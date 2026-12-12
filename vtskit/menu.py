@@ -57,7 +57,13 @@ and the letterbox group's buttons squeezed the same way; the program
 chain's subpicture entry names it for letterbox (`80 00 01 00`, as
 dvdauthor writes it given a stream of mode "letterbox"). The pan-scan
 group repeats the wide buttons, as dvdauthor writes it without a pan-scan
-stream. A 4:3 menu keeps one group of the normal type.
+stream. A 4:3 menu keeps one group of the normal type, and so does a
+16:9 menu with `letterbox_buttons` False (as 0.4.2 wrote every menu: up
+to 36 buttons, no letterbox stream, its program chain's subpicture entry
+naming the wide stream for every display); dvdauthor writes no such 16:9
+menu, but given a 16:9 menu whose VOB has no letterbox stream in a domain
+that declares one, it names none in that program chain's entry
+(`80 00 00 00`), as vtskit does.
 """
 
 import struct
@@ -111,6 +117,7 @@ class Menu:
     uops: int = 0                  # user operations the menu forbids (bit n: vtskit.vm.UOP_*)
     still: int | str | None = None  # hold the last picture: seconds 1-254, or 255 / "infinite"; None: no still
     up: int = 0                    # the menu (number in its domain, from 1) the Return key leads to; 0: none
+    letterbox_buttons: bool = True  # False: a 16:9 menu keeps one normal button group and no letterbox stream (0.4.2)
 
 
 @dataclass
@@ -202,6 +209,8 @@ def check(menu, width, height):
     if menu.entry is not None and menu.entry not in ENTRY_TYPES:
         raise VtsError(f"{menu.entry!r} is not a menu entry kind")
     still_time(menu)
+    if not isinstance(menu.letterbox_buttons, bool):
+        raise VtsError("letterbox_buttons is True or False")
     if not isinstance(menu.up, int) or menu.up < 0:
         raise VtsError(f"up {menu.up!r}: a menu's number in its domain, or 0 for none")
     _check_buttons(menu.buttons, menu.first_button, menu.button_offset, width, height)
