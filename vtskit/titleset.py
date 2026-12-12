@@ -35,6 +35,10 @@ IFO its VTSM_PGCI_UT (one language unit, a program chain a menu, the entry
 menus marked), VTSM_C_ADT and VTSM_VOBU_ADMAP, and the menus' attributes.
 As dvdauthor does, a titleset with a root menu and no chapter (PTT) menu
 gets an empty chapter-menu program chain that links to the root.
+A menu's still is its last cell's still time and its Return target the
+program chain's GoUp PGCN; a 16:9 menu with buttons carries a second
+subpicture stream and button group for the letterboxed picture
+(vtskit.menu says where each comes from).
 
 A title may be several parts in a row, each a program stream (its own VOB)
 or an Angles block of 2 to 9 streams the viewer switches between. An angle
@@ -324,12 +328,15 @@ def _still(seconds):
 
 
 def _pgc(commands, written, frame, subs, palette, title=True, stills=None, uops=0, video=None,
-         links=(0, 0, 0)):
+         links=(0, 0, 0), last_still=0, letterbox_sub=None):
     """One program chain: `commands` = (pre, post, {chapter: command});
     `stills` {chapter: seconds or None} holds the picture at the chapter's
     last cell's end. `video`: the domain's video attribute bytes, for the
     subpicture streams of a 16:9 picture. `links`: the next, previous and
-    group program chain numbers (0: none)."""
+    group program chain numbers (0: none). `last_still`: a menu's still
+    time, the last cell's still byte alone (its category kept, as
+    dvdauthor writes `<vob pause>`). `letterbox_sub`: the stream (0-31) a
+    16:9 menu's letterboxed picture shows, in place of the wide one."""
     pre, post, cell_commands = commands
     cells = written.cells
     programs = written.programs or [1]
@@ -372,7 +379,8 @@ def _pgc(commands, written, frame, subs, palette, title=True, stills=None, uops=
         for n, sub in enumerate(subs):
             k = sub - 0x20
             if wide:
-                entry = 0x80 << 24 | k << 16 | (0 if video[0] & 0x01 else k) << 8 | (0 if video[0] & 0x02 else k)
+                lb = k if letterbox_sub is None else letterbox_sub
+                entry = 0x80 << 24 | k << 16 | (0 if video[0] & 0x01 else lb) << 8 | (0 if video[0] & 0x02 else k)
             else:
                 entry = (0x80 | k) << 24
             struct.pack_into(">I", head, 0x1C + 4 * n, entry)
@@ -388,6 +396,11 @@ def _pgc(commands, written, frame, subs, palette, title=True, stills=None, uops=
     for c in cells:
         ends = c.last_of_program                     # the chapter's last cell(s)
         still = _still(stills[c.program]) if ends and c.program in stills else 0
+        if last_still and c is cells[-1]:
+            playback += struct.pack(">BBBB4sIIII", c.category, 0, last_still, 0,
+                                    nav.elapsed(c.e_ptm - c.s_ptm, frame), c.first_sector, c.first_ilvu_end,
+                                    c.last_vobu_sector, c.last_sector)
+            continue
         category = c.category & (~0x08 if still else 0xFF)     # (a stop is not seamless)
         playback += struct.pack(">BBBB4sIIII", category, 0, still,
                                 command_of.get(c.program, 0) if ends else 0,
@@ -449,12 +462,19 @@ def _pad(b):
 def _prepare(number, vob_id, path, cell_times, offset, extra=None, hli=None):
     """Read a title's or a menu's stream, place its cells and fill its
     navigation packs: (its WrittenTitle, its bytes). `extra`: a subpicture
-    unit to add after the first navigation pack."""
+    unit to add after the first navigation pack, or a 16:9 menu's (wide,
+    letterboxed) pair."""
     with open(path, "rb") as f:
         vob = ps.drop_padding(f.read())
     if extra is not None:
         stream = ps.scan(vob)
-        vob = spu.insert(vob, extra, nav.vobus(stream)[0].s_ptm)
+        pts = nav.vobus(stream)[0].s_ptm
+        if isinstance(extra, tuple):    # (wide, letterboxed): 0x20 after the nav pack, then 0x21
+            before = len(vob)
+            vob = spu.insert(vob, extra[0], pts)
+            vob = spu.insert(vob, extra[1], pts, sub=0x21, after=(len(vob) - before) // SECTOR)
+        else:
+            vob = spu.insert(vob, extra, pts)
     stream = ps.scan(vob)
     vs = nav.vobus(stream)
     starts = cell_starts(vs, stream.frame, cell_times)
@@ -855,9 +875,12 @@ def menu_domain(menus, language, offset=0, pan_scan=True, letterbox=True, frame=
     if menus and main not in entries:
         displaced, entries[0] = entries[0], main
     written, data = [], []
+    letterboxed = False         # a 16:9 menu with buttons carries a letterbox stream
     for n, m in enumerate(menus, 1):
         if not isinstance(m, menus_.Menu):
             raise VtsError(f"menu {n} is not a Menu")
+        if not isinstance(m.up, int) or not 0 <= m.up <= len(menus):
+            raise VtsError(f"menu {n}: up {m.up!r}: the domain has {len(menus)} menus")
         if m.stream is None:
             menus_.check(m, 1 << 12, 1 << 12)
             written.append(WrittenTitle(n, 0, 0, offset, [], [], None, programs=[], chunks=[],
@@ -873,7 +896,13 @@ def menu_domain(menus, language, offset=0, pan_scan=True, letterbox=True, frame=
             menus_.check(m, width, height)
             unit = menus_.unit(m, width, height)
             s_ptm = nav.vobus(probe)[0].s_ptm
-            hli = menus_.hli(m, s_ptm)
+            kinds = menus_.groups(probe.sequence[2] == 3, letterbox, pan_scan)
+            hli = menus_.hli(m, s_ptm, kinds, height)
+            if menus_.GROUP_LETTERBOX in kinds:
+                # (the wide overlay first, as sub-stream 0x20, then the
+                # letterboxed one, 0x21)
+                unit = (unit, menus_.unit(m, width, height, letterbox=True))
+                letterboxed = True
         else:
             menus_.check(m, 1 << 12, 1 << 12)
             unit, hli = None, None
@@ -889,6 +918,12 @@ def menu_domain(menus, language, offset=0, pan_scan=True, letterbox=True, frame=
         frame = with_vob[0].stream.frame
         video_attr, audio_count, audio_bytes, sp_count, sp_bytes, subs = _attributes(
             with_vob, pan_scan, letterbox, [()] * len(with_vob), [()] * len(with_vob), "menu")
+        if letterboxed:
+            # the letterbox stream is named in the wide stream's entry, not
+            # counted as a stream of its own (dvdauthor's menu attributes
+            # count one subpicture stream)
+            subs = [k for k in subs if k != 0x21]
+            sp_count = len(subs)
     else:
         if frame is None or video is None:
             raise VtsError("menus without streams: the frame rate and video attributes are needed")
@@ -898,7 +933,9 @@ def menu_domain(menus, language, offset=0, pan_scan=True, letterbox=True, frame=
     for m, w, entry in zip(menus, written, entries):
         cat = (0x80 | menus_.ENTRY_TYPES[entry]) << 24 if entry else 0
         pgcs.append(_pgc((m.pre, m.post or (EXIT,), {}), w, frame, subs, menus_.palette(m), title=False,
-                         uops=m.uops, video=video_attr))
+                         uops=m.uops, video=video_attr, links=(0, 0, m.up),
+                         last_still=menus_.still_time(m) if w.cells else 0,
+                         letterbox_sub=1 if letterboxed else None))
         cats.append(cat)
     flags = 0
     for k in kinds:

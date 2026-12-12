@@ -24,5 +24,5 @@ subtitles and angles, and dvdauthor's command language:
 
 from .errors import VtsError
 
-__version__ = "0.4.2"
+__version__ = "0.5.0"
 __all__ = ["VtsError"]

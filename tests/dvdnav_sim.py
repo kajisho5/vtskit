@@ -94,11 +94,22 @@ def _declare(lib):
         "dvdnav_get_number_of_angles": (ctypes.c_int, [P, ctypes.c_int32, i32p]),
         "dvdnav_get_angle_info": (ctypes.c_int, [P, i32p, i32p]),
         "dvdnav_angle_change": (ctypes.c_int, [P, ctypes.c_int32]),
+        "dvdnav_go_up": (ctypes.c_int, [P]),
+        "dvdnav_get_highlight_area": (ctypes.c_int, [P, ctypes.c_int32, ctypes.c_int32,
+                                                     ctypes.POINTER(HighlightArea)]),
     }
     for name, (res, args) in sigs.items():
         fn = getattr(lib, name)
         fn.restype = res
         fn.argtypes = args
+
+
+class HighlightArea(ctypes.Structure):
+    """dvdnav_highlight_area_t (dvdnav.h): a button's palette, rectangle,
+    time and number."""
+    _fields_ = [("palette", ctypes.c_uint32), ("sx", ctypes.c_uint16), ("sy", ctypes.c_uint16),
+                ("ex", ctypes.c_uint16), ("ey", ctypes.c_uint16), ("pts", ctypes.c_uint32),
+                ("buttonN", ctypes.c_uint32)]
 
 
 class NavError(RuntimeError):
@@ -118,6 +129,7 @@ class DvdSim:
         self.events = 0
         self.cells = []        # (domain, pgcn, cell) at every cell change
         self.stills = []       # (domain, pgcn, cell, length) at every still (255 = held)
+        self.skip_stills = True  # False: a still holds until the test moves on (a button, a key)
 
     def close(self):
         if self.h:
@@ -146,7 +158,8 @@ class DvdSim:
             length = int.from_bytes(self.buf.raw[:4], "little", signed=True)
             self.stills.append((self.domain(), self.pgcn(), self.cells[-1][2] if self.cells
                                 else None, length))
-            self.lib.dvdnav_still_skip(self.h)
+            if self.skip_stills:
+                self.lib.dvdnav_still_skip(self.h)
         elif e == EV_WAIT:
             self.lib.dvdnav_wait_skip(self.h)
         elif e == EV_STOP:
@@ -349,6 +362,19 @@ class DvdSim:
         """Press the remote's Menu key (or Title key with MENU_TITLE)."""
         if self.lib.dvdnav_menu_call(self.h, which or self.MENU_ROOT) != DVDNAV_STATUS_OK:
             raise NavError("menu_call failed: " + self._err())
+
+    def go_up(self):
+        """The remote's Return (Go Up) key: False when the player refuses."""
+        return self.lib.dvdnav_go_up(self.h) == DVDNAV_STATUS_OK
+
+    def highlight_area(self, button, mode=0):
+        """(sx, sy, ex, ey) of a button as libdvdnav draws it (mode 0:
+        selected, 1: activated), from the current navigation pack."""
+        pci = self.lib.dvdnav_get_current_nav_pci(self.h)
+        a = HighlightArea()
+        if self.lib.dvdnav_get_highlight_area(pci, button, mode, ctypes.byref(a)) != DVDNAV_STATUS_OK:
+            raise NavError(f"get_highlight_area {button}: " + self._err())
+        return a.sx, a.sy, a.ex, a.ey
 
     def title_key(self):
         self.menu_key(self.MENU_TITLE)

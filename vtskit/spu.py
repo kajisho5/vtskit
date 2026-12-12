@@ -212,16 +212,18 @@ def decode(unit):
     return area, pixels, cmds
 
 
-def insert(data, unit, pts, sub=0x20):
+def insert(data, unit, pts, sub=0x20, after=0):
     """The stream (bytes or bytearray) with the unit added right after its
-    first navigation pack, in packs of private stream 1, sub-stream `sub`,
-    stamped `pts`. Returns a new bytearray."""
+    first navigation pack (and the `after` packs that follow it, a unit
+    inserted before), in packs of private stream 1, sub-stream `sub`,
+    stamped `pts`, their clock going on from the pack before. Returns a new
+    bytearray."""
     packs = list(ps.iter_packs(data))
     if not packs or not packs[0].nav:
         raise VtsError("the stream does not start with a navigation pack")
     nav = bytes(data[:ps.SECTOR])
-    scr = packs[0].scr
-    out = bytearray(nav)
+    scr = packs[after].scr
+    out = bytearray(data[:(1 + after) * ps.SECTOR])
     remaining = unit
     first = True
     while remaining:
@@ -239,7 +241,7 @@ def insert(data, unit, pts, sub=0x20):
             pack += b"\x00\x00\x01\xbe" + struct.pack(">H", pad - 6) + b"\xff" * (pad - 6)
         out += pack
         first = False
-    out += data[ps.SECTOR:]
+    out += data[(1 + after) * ps.SECTOR:]
     return out
 
 

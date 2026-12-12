@@ -9,9 +9,9 @@ CONTRACT_VERSION = "1.0"
 
 TOOLS = [
     {"tool_id": "vtskit/titleset", "kind": "python", "python": "vtskit.titleset.write", "writes_media": True, "mutates_input": False,
-     "description": "Write a titleset (title and menu VOBs with filled navigation packs, VTS_nn_0.IFO and .BUP) into a VIDEO_TS folder"},
+     "description": "Write a titleset (title and menu VOBs with filled navigation packs, VTS_nn_0.IFO and .BUP) into a VIDEO_TS folder; menus may hold their last picture, name the menu the Return key leads to, and be 16:9 with highlights for the letterboxed picture"},
     {"tool_id": "vtskit/vmg", "kind": "python", "python": "vtskit.vmg.write", "writes_media": True, "mutates_input": False,
-     "description": "Write the video manager (VIDEO_TS.IFO, .BUP and the title menu's VOB)"},
+     "description": "Write the video manager (VIDEO_TS.IFO, .BUP and the title menu's VOB), its menus as a titleset's"},
     {"tool_id": "vtskit/subtitles", "kind": "python", "python": "vtskit.subtitles.mux", "writes_media": True, "mutates_input": False,
      "description": "Add subpicture subtitle streams to a title's program stream, as spumux does"},
     {"tool_id": "vtskit/plan", "kind": "python", "python": "vtskit.plan.plan", "writes_media": False, "mutates_input": False,
