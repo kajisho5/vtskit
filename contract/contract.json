@@ -1,7 +1,7 @@
 {
   "skill_id": "vtskit",
   "id": "vtskit",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "contract_version": "1.0",
   "provides": [
     {
@@ -41,7 +41,7 @@
       "python": "vtskit.titleset.write",
       "writes_media": true,
       "mutates_input": false,
-      "description": "Write a titleset (title and menu VOBs with filled navigation packs, VTS_nn_0.IFO and .BUP) into a VIDEO_TS folder"
+      "description": "Write a titleset (title and menu VOBs with filled navigation packs, VTS_nn_0.IFO and .BUP) into a VIDEO_TS folder; menus may hold their last picture, name the menu the Return key leads to, and be 16:9 with highlights for the letterboxed picture"
     },
     {
       "tool_id": "vtskit/vmg",
@@ -49,7 +49,7 @@
       "python": "vtskit.vmg.write",
       "writes_media": true,
       "mutates_input": false,
-      "description": "Write the video manager (VIDEO_TS.IFO, .BUP and the title menu's VOB)"
+      "description": "Write the video manager (VIDEO_TS.IFO, .BUP and the title menu's VOB), its menus as a titleset's"
     },
     {
       "tool_id": "vtskit/subtitles",

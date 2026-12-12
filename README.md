@@ -111,7 +111,20 @@ oncemore writing its discs with vtskit.
   remote keys they are marked for (root, audio, subpicture, angle, PTT);
   as dvdauthor arranges it, a domain whose menus name no root menu makes
   its first menu the root, and a titleset without a chapter menu gets one
-  that links to the first menu. A title may name the program chains that
+  that links to the first menu. A menu may hold its last picture with its buttons
+  active instead of ending (`still`: 1 to 254 seconds, or 255 /
+  `"infinite"`), written as its last cell's still time where dvdauthor
+  writes `<vob pause>`, and may name the menu of its domain the Return
+  key leads to (`up`: its number), the program chain's GoUp PGCN, which
+  dvdauthor does not write. A 16:9 menu with buttons has them right on a
+  4:3 set too: as dvdauthor writes it, its highlight information holds a
+  group of buttons for each way the picture may be shown (wide,
+  letterboxed, panned and scanned; up to 12 buttons with all three, 18
+  with two), and vtskit adds a second subpicture stream for the
+  letterboxed picture, the overlay and the buttons squeezed into the
+  letterbox band (the pan-scan group repeats the wide buttons, as
+  dvdauthor writes it without a pan-scan stream). A menu that sets neither
+  `still` nor `up` is written as in 0.4.2, unless it is 16:9 with buttons. A title may name the program chains that
   follow, precede and contain it (`next_pgc`, `prev_pgc`, `up_pgc`): under
   libdvdnav a title whose post commands run out plays on into its next
   program chain; dvdauthor writes none of these. A title may be
@@ -184,14 +197,19 @@ compiles for the same statement, and a disc described in its language
 titlesets) comes out with the same IFOs; for menus, the highlight
 information of every navigation pack and the IFOs' menu tables are
 dvdauthor's (its buttons made with spumux), and a menu's overlay in a
-normal colour is spumux's unit byte for byte; subtitles muxed by vtskit are
+normal colour is spumux's unit byte for byte; still menus (for ever, for some
+seconds, a cell of two) have dvdauthor's menu tables byte for byte, and a
+16:9 menu given spumux's buttons for the wide and the letterboxed picture
+(shown every way, without pan-scan, without letterbox) has dvdauthor's
+highlight information and menu tables; subtitles muxed by vtskit are
 spumux's units, placed where spumux places them, and the title written
 from that stream (4:3, and 16:9 with and without pan-scan or letterbox) is
 dvdauthor's; a title with buttons over the whole of it (one of them of
 several commands) is dvdauthor's VOB and IFO byte for byte, but for the
 palette. A VIDEO_TS written by vtskit alone plays
 its titles and chapters in order under libdvdnav, its commands jumping
-between titles, its menus' buttons lead where they say, and its jumps into
+between titles, its menus' buttons lead where they say, a still menu holds its picture
+with its buttons answering, the Return key leads to the menu named, and its jumps into
 another titleset's chapters land; a title with an angle block plays and
 switches angles under libdvdnav, every pointer of its navigation packs
 landing on the unit it names, and the pictures libdvdnav hands a player

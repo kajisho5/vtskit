@@ -31,6 +31,33 @@ From dvdauthor's output: the HLI is repeated whole in every VOBU
 button uses colour table 1, and in that table only the pattern code (1) is
 coloured: palette 0 and opaque when selected, palette 1 and opaque when
 activated.
+
+A menu may hold its last picture instead of ending (`still`): the still
+time of its last cell, the third byte of the cell's playback information
+(dvdinfo pgc.html, "cell still time"), which is where dvdauthor writes
+`<vob pause="...">` (255: until the viewer acts); its buttons stay active
+meanwhile. The program chain's own still time (dvdinfo: byte 0xA2 of the
+program chain) is not used: dvdauthor writes `<pgc pause>` at 0xA3, which
+dvdinfo calls the playback mode, so the two sources disagree there. A menu
+may name the menu the Return key leads to (`up`), as the program chain's
+"goup PGCN" (dvdinfo pgc.html); dvdauthor writes none.
+
+A 16:9 menu with buttons is shown wide on a 16:9 set, and letterboxed or
+panned and scanned on a 4:3 one. dvdinfo's btn_md says the buttons come in
+up to three groups, each of a type "(normal, lb, p/s)"; the rest is from
+dvdauthor's output for a 16:9 menu: one group for every way of showing the
+picture the video attributes permit, wide (type 1), letterbox (2) and
+pan-scan (4), in that order; the 36 button slots shared equally among them
+(12 each for three groups, 18 for two), each group's buttons numbered from
+1 within it; a group's buttons from the subpicture stream made for it, the
+wide stream's where there is none. vtskit writes a second subpicture
+stream for the letterboxed picture (sub-stream 0x21): the overlay squeezed
+into the band a 4:3 set shows (the middle three quarters of the lines),
+and the letterbox group's buttons squeezed the same way; the program
+chain's subpicture entry names it for letterbox (`80 00 01 00`, as
+dvdauthor writes it given a stream of mode "letterbox"). The pan-scan
+group repeats the wide buttons, as dvdauthor writes it without a pan-scan
+stream. A 4:3 menu keeps one group of the normal type.
 """
 
 import struct
@@ -82,6 +109,8 @@ class Menu:
     first_button: int = 0          # the button selected when the menu shows (0: the player's choice)
     button_offset: int = 0         # added to a number key's digit to pick a button
     uops: int = 0                  # user operations the menu forbids (bit n: vtskit.vm.UOP_*)
+    still: int | str | None = None  # hold the last picture: seconds 1-254, or 255 / "infinite"; None: no still
+    up: int = 0                    # the menu (number in its domain, from 1) the Return key leads to; 0: none
 
 
 @dataclass
@@ -172,6 +201,9 @@ def check(menu, width, height):
         _colour(menu.normal, "normal")
     if menu.entry is not None and menu.entry not in ENTRY_TYPES:
         raise VtsError(f"{menu.entry!r} is not a menu entry kind")
+    still_time(menu)
+    if not isinstance(menu.up, int) or menu.up < 0:
+        raise VtsError(f"up {menu.up!r}: a menu's number in its domain, or 0 for none")
     _check_buttons(menu.buttons, menu.first_button, menu.button_offset, width, height)
 
 
@@ -191,6 +223,59 @@ def _check_buttons(buttons, first_button, button_offset, width, height):
         raise VtsError(f"first button {first_button}: there are {len(buttons)}")
     if not 0 <= button_offset <= 255:
         raise VtsError("the button offset is 0 to 255")
+
+
+def still_time(menu):
+    """The still time of the menu's last cell: 0 (none), 1-254 seconds, or
+    255 (until the viewer acts)."""
+    s = menu.still
+    if s is None:
+        return 0
+    if s == "infinite":
+        return 0xFF
+    if isinstance(s, bool) or not isinstance(s, int) or not 1 <= s <= 255:
+        raise VtsError(f"a menu still of {s!r}: 1 to 254 seconds, or 255 / \"infinite\"")
+    return s
+
+
+GROUP_WIDE, GROUP_LETTERBOX, GROUP_PAN_SCAN = 1, 2, 4      # btn_md group types (dvdauthor's)
+
+
+def groups(wide, letterbox, pan_scan):
+    """The button groups' types: none for a 4:3 menu (one group of the
+    normal type), else wide and each other display the attributes permit.
+    (A 16:9 picture forbidden both letterbox and pan-scan is not something
+    dvdauthor writes; it keeps the one normal group.)"""
+    if not wide or not (letterbox or pan_scan):
+        return ()
+    return (GROUP_WIDE,) + ((GROUP_LETTERBOX,) if letterbox else ()) + ((GROUP_PAN_SCAN,) if pan_scan else ())
+
+
+def _letterbox_line(y, height):
+    """The first line of the letterboxed picture at or below line `y` of
+    the full one: a 16:9 picture letterboxed on a 4:3 set takes three
+    quarters of the lines, with a band of an eighth above and below."""
+    return height // 8 + -(-3 * y // 4)
+
+
+def letterbox_rect(rect, height):
+    """A button's rectangle on the letterboxed picture (at least a line)."""
+    x0, y0, x1, y1 = rect
+    a, b = _letterbox_line(y0, height), _letterbox_line(y1, height)
+    return (x0, a, x1, max(b, a + 1))
+
+
+def letterbox_overlay(o):
+    """An overlay squeezed into the letterbox band: line j of the band
+    shows line 4j/3 of the picture (the lines `letterbox_rect` keeps)."""
+    w, h = o.width, o.height
+    top, lines = h // 8, h - 2 * (h // 8)
+    pixels = bytearray(w * h)
+    for j in range(lines):
+        src = 4 * j // 3
+        if src < h:
+            pixels[(top + j) * w:(top + j + 1) * w] = o.pixels[src * w:(src + 1) * w]
+    return spu.Overlay(w, h, bytes(pixels))
 
 
 def overlay(menu, width, height):
@@ -213,43 +298,68 @@ def palette(menu):
     return tuple(colours)
 
 
-def unit(menu, width, height):
+def unit(menu, width, height, letterbox=False):
     """The menu's subpicture unit: the overlay, shown in the normal colour
-    (palette 0, its contrast) or not at all."""
+    (palette 0, its contrast) or not at all; `letterbox`: squeezed for the
+    letterboxed picture."""
     o = overlay(menu, width, height)
+    if letterbox:
+        o = letterbox_overlay(o) if menu.overlay is not None else spu.Overlay.from_rects(
+            width, height, [letterbox_rect(b.rect, height) for b in menu.buttons])
     if menu.normal is None:
         return spu.encode(o)
     return spu.encode(o, colours=(0, 0, 0, 0), contrasts=(0, _colour(menu.normal, "normal")[1], 0, 0))
 
 
-def hli(menu, s_ptm):
+def hli(menu, s_ptm, kinds=(), height=None):
     """The highlight information of the menu's navigation packs (the PCI
-    from 0x60 to 0x316), shown from `s_ptm`, the menu's first picture."""
+    from 0x60 to 0x316), shown from `s_ptm`, the menu's first picture;
+    `kinds`: the button groups of a 16:9 menu (`groups`), `height` its
+    picture's lines."""
     first = 1 if menu.normal is not None else 0
     return _hli(menu.buttons, s_ptm, 0xFFFFFFFF, menu.button_offset, menu.first_button,
                 (first, _colour(menu.highlight, "highlight")[1],
-                 first + 1, _colour(menu.select, "selection")[1]))
+                 first + 1, _colour(menu.select, "selection")[1]), kinds, height)
 
 
-def _hli(buttons, s_ptm, e_ptm, button_offset, first_button, colours):
+def _hli(buttons, s_ptm, e_ptm, button_offset, first_button, colours, kinds=(), height=None):
     """The highlight information (PCI 0x60 to 0x316): the buttons, shown
     from `s_ptm` to `e_ptm` (hli_s_ptm, hli_e_ptm; the user's selection
     ends with them, btn_sl_e_ptm), drawn selected and activated with the
     palette entries and contrasts `colours` (entry, contrast, entry,
-    contrast)."""
+    contrast). `kinds`: the types of the button groups (none: one group of
+    the normal type), each with the buttons in its share of the slots, the
+    letterbox group's squeezed into the letterbox band of `height` lines."""
     out = bytearray(0x316 - 0x60)
     if not buttons:
         return bytes(out)
-    struct.pack_into(">HIIIHBBBBBB", out, 0, 1, s_ptm, e_ptm, e_ptm, 0x1000,
+    mode = 0x1000
+    if kinds:
+        per = 36 // len(kinds)
+        if len(buttons) > per:
+            raise VtsError(f"{len(buttons)} buttons: a 16:9 menu shown {len(kinds)} ways has at most {per}")
+        mode = len(kinds) << 12
+        for g, kind in enumerate(kinds):
+            mode |= kind << (8 - 4 * g)
+    struct.pack_into(">HIIIHBBBBBB", out, 0, 1, s_ptm, e_ptm, e_ptm, mode,
                      button_offset, len(buttons), len(buttons), 0, first_button, 0)
     # colour table 1: the pattern code, the highlight's palette entry and
     # contrast when selected, the selection's when activated; the other
     # codes stay as they are
     hl, hl_c, sel, sel_c = colours
     out[0x16:0x1E] = bytes((0x00, hl << 4, 0x00, hl_c << 4, 0x00, sel << 4, 0x00, sel_c << 4))
-    for n, b in enumerate(buttons):
-        x0, y0, x1, y1 = b.rect
-        e = 0x2E + 18 * n
+    for g, kind in enumerate(kinds or (None,)):
+        rects = [b.rect if kind != GROUP_LETTERBOX else letterbox_rect(b.rect, height) for b in buttons]
+        _buttons(out, 0x2E + 18 * g * (36 // len(kinds or (None,))), buttons, rects)
+    return bytes(out)
+
+
+def _buttons(out, at, buttons, rects):
+    """A group's button entries (BTN_IT) from `at`: each button's colour
+    table, rectangle, auto action, neighbours (numbered within the group)
+    and command."""
+    for n, (b, (x0, y0, x1, y1)) in enumerate(zip(buttons, rects)):
+        e = at + 18 * n
         out[e] = 1 << 6 | x0 >> 4
         out[e + 1] = (x0 & 0xF) << 4 | x1 >> 8
         out[e + 2] = x1 & 0xFF
@@ -258,4 +368,3 @@ def _hli(buttons, s_ptm, e_ptm, button_offset, first_button, colours):
         out[e + 5] = y1 & 0xFF
         out[e + 6:e + 10] = bytes(k or n + 1 for k in (b.up, b.down, b.left, b.right))
         out[e + 10:e + 18] = b.command
-    return bytes(out)
