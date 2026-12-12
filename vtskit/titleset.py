@@ -26,7 +26,9 @@ from its output (tests/test_titleset.py compares the files byte for byte):
 * closed captions in the video are flagged in the video attributes' second
   byte: bit 7 for field 1, bit 6 for field 2;
 * the audio attributes' second byte is 0xC0 for AC-3 and DTS, 0x40 for
-  MPEG and 0x00 for 16-bit LPCM, plus the channels less one;
+  MPEG, and for LPCM its quantization and sample rate as its packets give
+  them (0x00 for 16 bits at 48 kHz, 0x80 for 24 bits), plus the channels
+  less one;
 * a 4:3 title forbids automatic pan-scan and letterbox (both are moot).
 
 With menus (vtskit.menu), the titleset also holds VTS_nn_0.VOB (every
@@ -81,7 +83,8 @@ _CODING = {"ac3": (0, 0xC0), "dts": (6, 0xC0), "mpeg": (2, 0x40), "lpcm": (4, 0x
 
 @dataclass
 class Audio:
-    """A sound stream's attributes: language (ISO 639-1) and channels."""
+    """A sound stream's attributes: language (ISO 639-1) and channels. An
+    LPCM stream's bits a sample and sample rate are read from its packets."""
     lang: str | None = None
     channels: int = 2
 
@@ -278,6 +281,27 @@ def _audio_kind(key):
     raise VtsError(f"sub-stream {sub:#x} is not a sound stream")
 
 
+def _lpcm_depth_and_rate(stream, sub):
+    """The top four bits of an LPCM stream's second attribute byte, from
+    its packets' format byte. dvdinfo ifo.html puts the quantization in the
+    top two bits of the attribute byte (0 = 16, 1 = 20, 2 = 24 bits) and
+    the sample rate in the next two, but names only 0 = 48 kHz; lpcm.html
+    gives the packet's format byte the same layout, with 1 = 96 kHz. That
+    the attribute byte takes 1 for 96 kHz too is observed: for ffmpeg's
+    pcm_dvd at 16 and 24 bits, 48 and 96 kHz, dvdauthor writes these four
+    bits as they are in the packets (0x00, 0x80, 0x10, 0x90). 20 bits
+    (0x40) is unobserved: ffmpeg does not encode it."""
+    formats = stream.lpcm.get(sub, set())
+    if len(formats) > 1:
+        raise VtsError(f"LPCM sub-stream {sub:#x} changes its format "
+                       f"({', '.join(f'{b:#04x}' for b in sorted(formats))})")
+    if not formats:
+        return 0x00
+    byte = next(iter(formats))
+    ps.lpcm_format(byte)                    # refuses the reserved values
+    return byte & 0xF0
+
+
 def _audio_attributes(stream, audio):
     keys = list(stream.audio)
     if len(keys) > 8:
@@ -287,9 +311,12 @@ def _audio_attributes(stream, audio):
     audio = list(audio) + [Audio()] * (len(keys) - len(audio))
     out = bytearray()
     for key, a in zip(keys, audio):
-        coding, second = _CODING[_audio_kind(key)]
+        kind = _audio_kind(key)
+        coding, second = _CODING[kind]
         if not 1 <= a.channels <= 8:
             raise VtsError(f"{a.channels} channels")
+        if kind == "lpcm":
+            second = _lpcm_depth_and_rate(stream, key[1])
         out += bytes((coding << 5 | (0x04 if a.lang else 0), second | (a.channels - 1)))
         out += _lang(a.lang) + bytes(4)
     return len(keys), bytes(out).ljust(64, b"\0")
