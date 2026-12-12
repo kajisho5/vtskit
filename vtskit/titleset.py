@@ -896,7 +896,8 @@ def menu_domain(menus, language, offset=0, pan_scan=True, letterbox=True, frame=
             menus_.check(m, width, height)
             unit = menus_.unit(m, width, height)
             s_ptm = nav.vobus(probe)[0].s_ptm
-            kinds = menus_.groups(probe.sequence[2] == 3, letterbox, pan_scan)
+            kinds = menus_.groups(probe.sequence[2] == 3, letterbox, pan_scan) \
+                if m.letterbox_buttons else ()      # (opted out: 0.4.2's one normal group)
             hli = menus_.hli(m, s_ptm, kinds, height)
             if menus_.GROUP_LETTERBOX in kinds:
                 # (the wide overlay first, as sub-stream 0x20, then the
@@ -935,7 +936,11 @@ def menu_domain(menus, language, offset=0, pan_scan=True, letterbox=True, frame=
         pgcs.append(_pgc((m.pre, m.post or (EXIT,), {}), w, frame, subs, menus_.palette(m), title=False,
                          uops=m.uops, video=video_attr, links=(0, 0, m.up),
                          last_still=menus_.still_time(m) if w.cells else 0,
-                         letterbox_sub=1 if letterboxed else None))
+                         # (each program chain names its own streams: a menu
+                         # opted out of the letterbox buttons keeps 0.4.2's
+                         # entry, as dvdauthor names no letterbox stream for a
+                         # menu whose VOB has none)
+                         letterbox_sub=1 if letterboxed and m.letterbox_buttons else None))
         cats.append(cat)
     flags = 0
     for k in kinds:

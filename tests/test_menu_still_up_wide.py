@@ -449,5 +449,112 @@ class TestUnchanged(unittest.TestCase):
         last_cell = first + struct.unpack_from(">H", ifo, first + 0xE8)[0] + 24 + 2
         self.assertEqual(diff, [first + 0xA1, last_cell])           # GoUp PGCN's low byte, the still
 
+@unittest.skipUnless(TOOLS_OK, "needs ffmpeg, dvdauthor and spumux")
+class TestSingleGroup(unittest.TestCase):
+    """A 16:9 menu opted out of the letterbox and pan-scan buttons
+    (`letterbox_buttons=False`) is written as 0.4.2 wrote it: one button
+    group of the normal type, up to 36 buttons, no letterbox stream, the
+    program chain's entry naming the wide stream for every display
+    (checked byte for byte against 0.4.2, a 24-button menu every way of
+    showing it, when this was made). Beside a menu with letterbox buttons,
+    each program chain names its own streams, as dvdauthor does given a
+    domain with a letterbox stream and a menu whose VOB has none."""
+
+    RECTS24 = [(40 + 170 * (k % 4), 40 + 60 * (k // 4), 200 + 170 * (k % 4), 80 + 60 * (k // 4))
+               for k in range(24)]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = t = tempfile.mkdtemp(prefix="vtskit-single-")
+        cls.menu_mpg, cls.a = os.path.join(t, "menu.mpg"), os.path.join(t, "a.mpg")
+        encode(cls.menu_mpg, seconds=3, aspect="16:9")
+        encode(cls.a, seconds=2, aspect="16:9")
+        loop = vm.assemble([vm.link_cn(1)])
+        title1 = vm.jump_vts_tt(1).encode()
+        many = [Button(r, title1) for r in cls.RECTS24]
+        # a mixed domain: the root menu with letterbox buttons, a second of
+        # 24 buttons in one group; the VMG's title menu in one group alone
+        cls.mixed = os.path.join(t, "mixed")
+        ts = titleset.write(cls.mixed, 1, [Title(cls.a)], menus=[
+            Menu(cls.menu_mpg, two_buttons(title1, vm.link_pgcn(2).encode()), pre=HL, post=loop, entry="root"),
+            Menu(cls.menu_mpg, many, post=loop, letterbox_buttons=False)])
+        vmg.write(cls.mixed, [ts], menus=[
+            Menu(cls.menu_mpg, two_buttons(vm.jump_tt(1).encode(), vm.jump_tt(1).encode()), pre=HL,
+                 post=loop, entry="title", letterbox_buttons=False)])
+        # dvdauthor: the same domain, the second menu's VOB with spumux's
+        # wide stream only
+        spu_xml(os.path.join(t, "wide.xml"), t, RECTS, "w")
+        spu_xml(os.path.join(t, "lb.xml"), t, [menu.letterbox_rect(r, 480) for r in RECTS], "l")
+        wide, both = os.path.join(t, "wide.mpg"), os.path.join(t, "both.mpg")
+        spumux(cls.menu_mpg, wide, 0, os.path.join(t, "wide.xml"))
+        spumux(wide, both, 1, os.path.join(t, "lb.xml"))
+        b = '<button name="b1">jump title 1;</button><button name="b2">jump menu 2;</button>'
+        dvdauthor(os.path.join(t, "dvd.xml"), f'''<dvdauthor dest="{t}/dvd"><vmgm/>
+ <titleset><menus><video format="ntsc" aspect="16:9"/>
+   <subpicture><stream id="0" mode="widescreen"/><stream id="1" mode="letterbox"/></subpicture>
+   <pgc entry="root"><vob file="{both}"/>{b}<post>jump cell 1;</post></pgc>
+   <pgc><vob file="{wide}"/>{b}<post>jump cell 1;</post></pgc></menus>
+  <titles><video format="ntsc" aspect="16:9"/><pgc><vob file="{cls.a}"/></pgc></titles></titleset>
+</dvdauthor>''')
+        cls.theirs = os.path.join(t, "dvd", "VIDEO_TS")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_one_group(self):
+        ifo, vob = (read(os.path.join(self.mixed, n)) for n in ("VTS_01_0.IFO", "VTS_01_0.VOB"))
+        root, second = pgcs(ifo, 0xD0)[:2]
+        self.assertEqual(root[0x1C:0x24].hex(), "8000010000000000")    # names the letterbox stream
+        self.assertEqual(second[0x1C:0x24].hex(), "8000000000000000")  # 0.4.2's: the wide stream
+        self.assertEqual(struct.unpack_from(">H", ifo, 0x154)[0], 1)    # one subpicture stream counted
+        # the second menu's VOB: one stream, one normal group of 24 buttons
+        start = struct.unpack_from(">I", cells(second)[0], 8)[0]
+        end = struct.unpack_from(">I", cells(second)[0], 20)[0]
+        part = vob[start * 2048:(end + 1) * 2048]
+        self.assertEqual(sorted(sub_streams(part)), [0x20])
+        self.assertEqual(sorted(sub_streams(vob[:start * 2048])), [0x20, 0x21])
+        for s in navs(part):
+            o = s * 2048 + 0x2D + 0x60
+            self.assertEqual(struct.unpack_from(">HBB", part, o + 0x0E), (0x1000, 0, 24))
+        vmg_ifo, vmg_vob = (read(os.path.join(self.mixed, n)) for n in ("VIDEO_TS.IFO", "VIDEO_TS.VOB"))
+        self.assertEqual(pgcs(vmg_ifo, 0xC8)[0][0x1C:0x24].hex(), "8000000000000000")
+        self.assertEqual(sorted(sub_streams(vmg_vob)), [0x20])
+        self.assertEqual(struct.unpack_from(">H", vmg_vob, 0x2D + 0x6E)[0], 0x1000)
+
+    def test_entries_as_dvdauthor(self):
+        mine, theirs = (pgcs(read(os.path.join(f, "VTS_01_0.IFO")), 0xD0)[:2] for f in (self.mixed, self.theirs))
+        self.assertEqual([p[0x1C:0x24] for p in mine], [p[0x1C:0x24] for p in theirs])
+        a, b = (read(os.path.join(f, "VTS_01_0.IFO")) for f in (self.mixed, self.theirs))
+        self.assertEqual(a[0x100:0x15C], b[0x100:0x15C])               # the menu attributes
+
+    def test_limits(self):
+        thirty_six = [Button((10 * k, 0, 10 * k + 8, 8), bytes(8)) for k in range(36)]
+        menu.check(Menu("x", thirty_six, letterbox_buttons=False), 720, 480)
+        with self.assertRaisesRegex(VtsError, "at most 36"):
+            menu.check(Menu("x", thirty_six + thirty_six[:1], letterbox_buttons=False), 720, 480)
+        with self.assertRaisesRegex(VtsError, "letterbox_buttons"):
+            menu.check(Menu("x", letterbox_buttons=None), 720, 480)
+        self.assertTrue(Menu("x").letterbox_buttons)                    # the default: 0.5.0's groups
+
+    @unittest.skipUnless(LIBDVDNAV, "needs libdvdnav")
+    def test_mixed_domain_plays(self):
+        with dvdnav_sim.DvdSim(self.mixed, LIBDVDNAV) as d:
+            d.wait_menu()
+            self.assertEqual((d.domain(), d.button_count()), ("vmgm", 2))
+            d.activate(1)
+            self.assertEqual(d.wait_title(), (1, 1))
+            d.menu_key()
+            self.assertEqual(d.wait_menu(), 1)
+            self.assertEqual(d.button_count(), 2)
+            self.assertEqual([d.highlight_area(n) for n in (1, 2)], list(RECTS))
+            d.activate(2)                                               # the one-group menu
+            self.assertEqual(d.wait_menu(), 2)
+            self.assertEqual(d.button_count(), 24)
+            self.assertEqual(d.highlight_area(24), self.RECTS24[23])
+            d.activate(24)
+            self.assertEqual(d.wait_title(), (1, 1))
+
+
 if __name__ == "__main__":
     unittest.main()

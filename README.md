@@ -123,8 +123,14 @@ oncemore writing its discs with vtskit.
   with two), and vtskit adds a second subpicture stream for the
   letterboxed picture, the overlay and the buttons squeezed into the
   letterbox band (the pan-scan group repeats the wide buttons, as
-  dvdauthor writes it without a pan-scan stream). A menu that sets neither
-  `still` nor `up` is written as in 0.4.2, unless it is 16:9 with buttons. A title may name the program chains that
+  dvdauthor writes it without a pan-scan stream). A 16:9 menu may opt out
+  (`letterbox_buttons=False`, for a menu with more buttons than the groups
+  leave room for): it is written as 0.4.2 wrote it, one group of up to 36
+  buttons and no letterbox stream, its program chain naming no letterbox
+  stream; beside menus that have one, each program chain names its own
+  streams, as dvdauthor does. A menu that sets none of `still`, `up` and
+  `letterbox_buttons` is written as in 0.4.2, unless it is 16:9 with
+  buttons. A title may name the program chains that
   follow, precede and contain it (`next_pgc`, `prev_pgc`, `up_pgc`): under
   libdvdnav a title whose post commands run out plays on into its next
   program chain; dvdauthor writes none of these. A title may be
@@ -201,7 +207,9 @@ normal colour is spumux's unit byte for byte; still menus (for ever, for some
 seconds, a cell of two) have dvdauthor's menu tables byte for byte, and a
 16:9 menu given spumux's buttons for the wide and the letterboxed picture
 (shown every way, without pan-scan, without letterbox) has dvdauthor's
-highlight information and menu tables; subtitles muxed by vtskit are
+highlight information and menu tables; a menu opted out of the letterbox buttons beside one
+that has them gets the subpicture entry dvdauthor writes for a menu whose
+VOB has no letterbox stream, and the two play under libdvdnav; subtitles muxed by vtskit are
 spumux's units, placed where spumux places them, and the title written
 from that stream (4:3, and 16:9 with and without pan-scan or letterbox) is
 dvdauthor's; a title with buttons over the whole of it (one of them of
