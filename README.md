@@ -97,7 +97,10 @@ oncemore writing its discs with vtskit.
   a program chain a title (programs and cells one a chapter, its pre, post
   and cell commands given as bytes), the time maps, the cell and VOBU
   address tables. A chapter starts at the VOBU nearest its time, as
-  dvdauthor places it. A title's stream is read through a memory map and
+  dvdauthor places it. An LPCM sound stream's attributes give its bits a
+  sample (16, 20 or 24) and its sample rate (48 or 96 kHz) as its packets
+  do (dvdinfo lpcm.html), as dvdauthor writes them; until 0.6.0 every LPCM
+  stream was described as 16 bits at 48 kHz. A title's stream is read through a memory map and
   copied out in blocks, its navigation packs kept aside, so a title of
   gigabytes is not held in memory. With menus (`vtskit.menu`: a Menu's stream, its
   Buttons with their rectangles, arrow-key neighbours and commands, its
@@ -195,7 +198,8 @@ oncemore writing its discs with vtskit.
 The tests give the same titles to dvdauthor and to vtskit, and the IFO and
 the VOBs must be the same byte for byte: NTSC and PAL, 4:3 and 16:9,
 chapters on and between VOBU starts, two titles in a titleset, AC-3, LPCM
-and MPEG sound with languages, B-pictures, short GOPs, a 40-second title,
+and MPEG sound with languages, LPCM of 24 bits at 48 and 96 kHz (ffmpeg's
+pcm_dvd, which libdvdnav also reads as dvdauthor's), B-pictures, short GOPs, a 40-second title,
 a subtitle track, two titlesets and three (whose attributes take the VMG
 a second sector); every command form is the bytes dvdauthor
 compiles for the same statement, and a disc described in its language

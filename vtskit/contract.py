@@ -9,7 +9,7 @@ CONTRACT_VERSION = "1.0"
 
 TOOLS = [
     {"tool_id": "vtskit/titleset", "kind": "python", "python": "vtskit.titleset.write", "writes_media": True, "mutates_input": False,
-     "description": "Write a titleset (title and menu VOBs with filled navigation packs, VTS_nn_0.IFO and .BUP) into a VIDEO_TS folder; menus may hold their last picture, name the menu the Return key leads to, and be 16:9 with highlights for the letterboxed picture (or, opted out, one button group of up to 36 as 0.4.2 wrote it)"},
+     "description": "Write a titleset (title and menu VOBs with filled navigation packs, VTS_nn_0.IFO and .BUP) into a VIDEO_TS folder; menus may hold their last picture, name the menu the Return key leads to, and be 16:9 with highlights for the letterboxed picture (or, opted out, one button group of up to 36 as 0.4.2 wrote it); LPCM sound of 16, 20 or 24 bits at 48 or 96 kHz is described as its packets give it"},
     {"tool_id": "vtskit/vmg", "kind": "python", "python": "vtskit.vmg.write", "writes_media": True, "mutates_input": False,
      "description": "Write the video manager (VIDEO_TS.IFO, .BUP and the title menu's VOB), its menus as a titleset's"},
     {"tool_id": "vtskit/subtitles", "kind": "python", "python": "vtskit.subtitles.mux", "writes_media": True, "mutates_input": False,

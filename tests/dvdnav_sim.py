@@ -85,6 +85,7 @@ def _declare(lib):
         "dvdnav_audio_stream_to_lang": (ctypes.c_uint16, [P, ctypes.c_uint8]),
         "dvdnav_audio_stream_channels": (ctypes.c_uint16, [P, ctypes.c_uint8]),
         "dvdnav_audio_stream_format": (ctypes.c_uint16, [P, ctypes.c_uint8]),
+        "dvdnav_get_audio_attr": (ctypes.c_int, [P, ctypes.c_uint8, ctypes.c_void_p]),
         "dvdnav_spu_stream_to_lang": (ctypes.c_uint16, [P, ctypes.c_uint8]),
         "dvdnav_get_title_string": (ctypes.c_int, [P, ctypes.POINTER(ctypes.c_char_p)]),
         "dvdnav_menu_call": (ctypes.c_int, [P, ctypes.c_int]),
@@ -269,6 +270,16 @@ class DvdSim:
     def audio_format(self, stream):
         """DVD_AUDIO_FORMAT_*: AUDIO_AC3, AUDIO_LPCM, AUDIO_DTS ..."""
         return self.lib.dvdnav_audio_stream_format(self.h, stream)
+
+    def audio_attr(self, stream):
+        """The bytes of the audio_attr_t dvdnav_get_audio_attr fills for a
+        stream, for comparing two discs: the structure is declared outside
+        dvdnav.h, so it is not interpreted here, only held in a zeroed
+        buffer larger than it can be."""
+        buf = ctypes.create_string_buffer(64)
+        if self.lib.dvdnav_get_audio_attr(self.h, stream, buf) != DVDNAV_STATUS_OK:
+            raise NavError(f"dvdnav_get_audio_attr failed for stream {stream}")
+        return buf.raw
 
     def subtitle_lang(self, stream):
         return self._lang(self.lib.dvdnav_spu_stream_to_lang(self.h, stream))

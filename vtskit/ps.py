@@ -40,12 +40,13 @@ def _pts(b, o):
 
 class Pes:
     """One PES packet in a pack."""
-    __slots__ = ("sid", "sub", "pts", "start", "end", "frames")
+    __slots__ = ("sid", "sub", "pts", "start", "end", "frames", "lpcm")
 
-    def __init__(self, sid, sub, pts, start, end, frames):
+    def __init__(self, sid, sub, pts, start, end, frames, lpcm=None):
         self.sid, self.sub, self.pts = sid, sub, pts
         self.start, self.end = start, end          # the payload, as byte offsets in the stream
         self.frames = frames                       # (audio) frames that begin in this packet
+        self.lpcm = lpcm                           # (LPCM) the byte of its format, see lpcm_format
 
 
 class Pack:
@@ -79,13 +80,15 @@ def iter_packs(data):
             elif sid == 0xE0 or sid == 0xBD or 0xC0 <= sid <= 0xDF:
                 pts = _pts(p, o + 9) if p[o + 7] & 0x80 else None
                 start = o + 9 + p[o + 8]
-                sub, frames = None, None
+                sub, frames, lpcm = None, None, None
                 if sid == 0xBD:
                     sub = p[start]
                     if sub in SUB_AC3 or sub in SUB_DTS or sub in SUB_LPCM:
                         frames = p[start + 1]
+                    if sub in SUB_LPCM and start + 5 < end:
+                        lpcm = p[start + 5]
                     start += 1
-                pes.append(Pes(sid, sub, pts, base + start, base + end, frames))
+                pes.append(Pes(sid, sub, pts, base + start, base + end, frames, lpcm))
             o = end
         yield Pack(i, scr, nav, pes)
 
@@ -370,6 +373,7 @@ class Stream:
         self.audio = {}              # (stream id, sub-stream) -> [(sector, pts, frames)]
         self.mpeg_audio = {}         # stream id -> [bytes so far, first 4 bytes]
         self.subpictures = {}        # sub-stream -> [(first sector, shown from, until)]
+        self.lpcm = {}               # LPCM sub-stream -> {format bytes of its packets}
 
     @property
     def video_end(self):
@@ -406,6 +410,8 @@ def scan(data):
             elif e.sid == 0xBD or 0xC0 <= e.sid <= 0xDF:
                 key = (0xBD, e.sub) if e.sid == 0xBD else (e.sid, None)
                 out.audio.setdefault(key, []).append((pk.sector, e.pts, e.frames))
+                if e.lpcm is not None:
+                    out.lpcm.setdefault(e.sub, set()).add(e.lpcm)
                 if e.sid != 0xBD:
                     m = out.mpeg_audio.setdefault(e.sid, [0, bytes(data[e.start:e.start + 4])])
                     m[0] += e.end - e.start
@@ -414,6 +420,19 @@ def scan(data):
     out.sequence = video.sequence
     out.subpictures = spu.units
     return out
+
+
+def lpcm_format(byte):
+    """(bits a sample, samples a second, channels) of an LPCM packet's format
+    byte, the fifth after its sub-stream number (dvdinfo lpcm.html: the
+    quantisation word length in the top two bits, 0 = 16, 1 = 20, 2 = 24;
+    the sample frequency in the next two, 0 = 48 kHz, 1 = 96 kHz; a
+    reserved bit; the channels less one in the low three)."""
+    bits = (16, 20, 24, None)[byte >> 6]
+    rate = (48000, 96000, None, None)[(byte >> 4) & 3]
+    if bits is None or rate is None:
+        raise VtsError(f"an LPCM packet of a reserved format ({byte:#04x})")
+    return bits, rate, (byte & 7) + 1
 
 
 def audio_streams(packs):
