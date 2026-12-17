@@ -29,7 +29,10 @@ from its output (tests/test_titleset.py compares the files byte for byte):
   MPEG, and for LPCM its quantization and sample rate as its packets give
   them (0x00 for 16 bits at 48 kHz, 0x80 for 24 bits), plus the channels
   less one;
-* a 4:3 title forbids automatic pan-scan and letterbox (both are moot).
+* a 4:3 title forbids automatic pan-scan and letterbox (both are moot);
+* a subpicture stream's code extension (CONTENT) is the attributes' sixth
+  byte, the values SPRM 19 lists, as dvdauthor writes `content="forced"`
+  and the others; the fifth byte stays 0.
 
 With menus (vtskit.menu), the titleset also holds VTS_nn_0.VOB (every
 menu's VOB with its subpicture overlay and highlight information), and the
@@ -89,9 +92,22 @@ class Audio:
     channels: int = 2
 
 
+# A subpicture stream's code extension (dvdinfo ifo.html: the attributes'
+# sixth byte, "see SPRM #19"; Wikibooks "Inside DVD-Video", Interaction
+# Machine, gives SPRM 19's values): what kind of subtitles the stream holds,
+# which a player may match against the viewer's preference. "forced" is a
+# stream whose subtitles are shown with subtitles off (spu.encode forced).
+CONTENT = {"normal": 1, "large": 2, "children": 3, "normal_captions": 5,
+           "large_captions": 6, "children_captions": 7, "forced": 9, "director": 13,
+           "large_director": 14, "children_director": 15}
+
+
 @dataclass
 class Subpicture:
+    """A subpicture stream's attributes: language (ISO 639-1) and what it
+    holds (a key of CONTENT, or None: not specified)."""
     lang: str | None = None
+    content: str | None = None
 
 
 @dataclass
@@ -331,7 +347,9 @@ def _subpicture_attributes(stream, subpictures):
     subpictures = list(subpictures) + [Subpicture()] * (len(subs) - len(subpictures))
     out = bytearray()
     for s in subpictures:
-        out += bytes((0x01 if s.lang else 0, 0)) + _lang(s.lang) + bytes(2)
+        if s.content is not None and s.content not in CONTENT:
+            raise VtsError(f"subpicture content {s.content!r} (one of {', '.join(CONTENT)})")
+        out += bytes((0x01 if s.lang else 0, 0)) + _lang(s.lang) + bytes((0, CONTENT.get(s.content, 0)))
     return len(subs), bytes(out).ljust(192, b"\0"), subs
 
 

@@ -183,7 +183,37 @@ class TestAgainstSpumux(unittest.TestCase):
         self.same_titleset(data, "dvdwidenops", 'aspect="16:9" widescreen="nopanscan"', pan_scan=False)
         self.same_titleset(data, "dvdwidenolb", 'aspect="16:9" widescreen="noletterbox"', letterbox=False)
 
-    def same_titleset(self, data, name, video_attrs, **kw):
+    def test_forced_stream_as_dvdauthor(self):
+        # a stream of forced subtitles and one of captions: the code
+        # extension is the attributes' sixth byte, as dvdauthor writes
+        # content="forced" and "normal_cc" (SPRM 19's 9 and 5)
+        self.same_titleset(self.mine, "dvdforced", 'aspect="4:3"',
+                           subs=(("en", "forced", "forced"), ("ja", "normal_captions", "normal_cc")))
+        ifo = read(os.path.join(self.tmp, "dvdforced-vts", "VTS_01_0.IFO"))
+        self.assertEqual(ifo[0x256:0x25C], bytes((1, 0)) + b"en" + bytes((0, 9)))
+        self.assertEqual(ifo[0x25C:0x262], bytes((1, 0)) + b"ja" + bytes((0, 5)))
+
+    @unittest.skipUnless(LIBDVDNAV, "needs libdvdnav")
+    def test_forced_stream_under_libdvdnav(self):
+        t = self.tmp
+        mpg = os.path.join(t, "forced.mpg")
+        with open(mpg, "wb") as f:
+            f.write(self.mine)
+        out = os.path.join(t, "forced-disc")
+        ts = titleset.write(out, 1, [Title(mpg, (0, 3), (Audio("en", 2),),
+                                           (Subpicture("en", "forced"), Subpicture("ja")),
+                                           palette=(BLACK, GREY, WHITE))])
+        vmg.write(out, [ts])
+        with dvdnav_sim.DvdSim(out, LIBDVDNAV) as d:
+            self.assertEqual(d.wait_title(), (1, 1))
+            self.assertEqual([d.subtitle_lang(0), d.subtitle_lang(1)], ["en", "ja"])
+
+    def test_content_refused(self):
+        with self.assertRaises(VtsError):
+            titleset.write(os.path.join(self.tmp, "bad"), 1,
+                           [Title(self.plain, (0,), (Audio("en", 2),), (Subpicture("en", "shown"),))])
+
+    def same_titleset(self, data, name, video_attrs, subs=(("en", None, None), ("ja", None, None)), **kw):
         t = self.tmp
         mpg = os.path.join(t, name + ".mpg")
         with open(mpg, "wb") as f:
@@ -191,12 +221,15 @@ class TestAgainstSpumux(unittest.TestCase):
         out = os.path.join(t, name)
         with open(out + ".xml", "w") as f:
             f.write(f'<dvdauthor dest="{out}"><vmgm/><titleset><titles><video format="ntsc" {video_attrs}/>'
-                    '<audio format="ac3" channels="2" lang="en"/><subpicture lang="en"/><subpicture lang="ja"/>'
+                    '<audio format="ac3" channels="2" lang="en"/>' + "".join(
+                        f'<subpicture lang="{lang}"' + (f' content="{theirs}"' if theirs else "") + "/>"
+                        for lang, _, theirs in subs) +
                     f'<pgc><vob file="{mpg}" chapters="0,3"/></pgc></titles></titleset></dvdauthor>')
         subprocess.run(["dvdauthor", "-x", out + ".xml"], check=True, capture_output=True,
                        env={**os.environ, "VIDEO_FORMAT": "NTSC"})
         mine = os.path.join(t, name + "-vts")
-        titleset.write(mine, 1, [Title(mpg, (0, 3), (Audio("en", 2),), (Subpicture("en"), Subpicture("ja")),
+        titleset.write(mine, 1, [Title(mpg, (0, 3), (Audio("en", 2),),
+                                       tuple(Subpicture(lang, ours) for lang, ours, _ in subs),
                                        palette=())], **kw)
         self.assertEqual(read(os.path.join(mine, "VTS_01_1.VOB")), read(os.path.join(out, "VIDEO_TS", "VTS_01_1.VOB")))
         a, b = read(os.path.join(mine, "VTS_01_0.IFO")), read(os.path.join(out, "VIDEO_TS", "VTS_01_0.IFO"))
