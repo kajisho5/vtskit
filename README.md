@@ -100,7 +100,11 @@ oncemore writing its discs with vtskit.
   dvdauthor places it. An LPCM sound stream's attributes give its bits a
   sample (16, 20 or 24) and its sample rate (48 or 96 kHz) as its packets
   do (dvdinfo lpcm.html), as dvdauthor writes them; until 0.6.0 every LPCM
-  stream was described as 16 bits at 48 kHz. A title's stream is read through a memory map and
+  stream was described as 16 bits at 48 kHz. A subpicture stream's
+  attributes may say what it holds (`Subpicture(lang, content)`: "forced",
+  "normal", "large", "children", the captions and the director's comments,
+  SPRM 19's values), as dvdauthor writes `<subpicture content=...>`; since
+  0.7.0, and nothing when it is not given. A title's stream is read through a memory map and
   copied out in blocks, its navigation packs kept aside, so a title of
   gigabytes is not held in memory. With menus (`vtskit.menu`: a Menu's stream, its
   Buttons with their rectangles, arrow-key neighbours and commands, its
@@ -160,7 +164,8 @@ oncemore writing its discs with vtskit.
   highlighted (SetHL_BTNN 1 before its own pre commands).
 * `vtskit.subtitles` adds subtitles to a title's program stream, as spumux
   does: each cue a picture of up to four colours placed on the screen and
-  shown for a while, as subpicture packs a little before their time.
+  shown for a while, as subpicture packs a little before their time A
+  cue may be forced (`Cue.forced`): shown even with subtitles off.
 * `vtskit.lang` compiles dvdauthor's command language (`jump title 2;`,
   `if (g5 != 0) { button = g5; }`, `call menu entry root;`) for the domain
   a text runs in, to the same commands dvdauthor writes for it: a tool
@@ -200,7 +205,7 @@ the VOBs must be the same byte for byte: NTSC and PAL, 4:3 and 16:9,
 chapters on and between VOBU starts, two titles in a titleset, AC-3, LPCM
 and MPEG sound with languages, LPCM of 24 bits at 48 and 96 kHz (ffmpeg's
 pcm_dvd, which libdvdnav also reads as dvdauthor's), B-pictures, short GOPs, a 40-second title,
-a subtitle track, two titlesets and three (whose attributes take the VMG
+a subtitle track, a forced subtitle stream and a captions stream, two titlesets and three (whose attributes take the VMG
 a second sector); every command form is the bytes dvdauthor
 compiles for the same statement, and a disc described in its language
 (menus of commands alone, buttons of several commands, cell commands, two
