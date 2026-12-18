@@ -38,6 +38,7 @@ installs it and fails on any skip).
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -45,9 +46,10 @@ import time
 import unittest
 from pathlib import Path
 
-from vtskit import spu, subtitles
+from vtskit import spu, subtitles, vmg
 from vtskit.ps import Mapped
 
+from . import parity_cli
 from .test_ps_identity import stream as synthetic
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -311,6 +313,11 @@ def synthetic_cases(fx, names):
     yield from subtitle_cases(p, "s.mpg", "slow.mpg", ("nonav.mpg", "notpack.mpg", "spunopts.mpg", "backwards.mpg",
                                                        "empty.mpg", "odd.mpg"))
     yield from menu_cases(p, "s.mpg", "s3.mpg", True)
+    yield from vm_cases()
+    yield from compile_cases()
+    yield from plan_cases()
+    yield from vmg_cases(p, "s.mpg", "s3.mpg", "s1.mpg")
+    yield from ifo_cases(p, "s.mpg", "s3.mpg")
 
     # the command line
     yield "contract", Case(["contract"], python=[sys.executable, "-m", "vtskit"])
@@ -320,8 +327,23 @@ def synthetic_cases(fx, names):
         yield f"vtskit {argv}", Case(argv, python=[sys.executable, "-m", "vtskit"], status_only=True)
     for argv in (["scan"], ["scan", "a", "b"], ["scan", "--bogus", "a"], ["fill", "a"], ["fill", "a", "b", "--lbn", "x"],
                  ["fill", "a", "b", "--chapter"], ["titleset", "a"], ["titleset", "a", "b", "c"], ["scan", "-h"],
-                 ["fill", "--help"], ["titleset", "-h"], ["subtitles", "a"], ["spu", "a", "b", "c"], ["spu", "-h"]):
+                 ["fill", "--help"], ["titleset", "-h"], ["subtitles", "a"], ["spu", "a", "b", "c"], ["spu", "-h"],
+                 ["vm"], ["vm", "a", "b"], ["vm", "-h"], ["compile"], ["compile", "a", "b"], ["vmg", "a"],
+                 ["vmg", "a", "b", "c"], ["vmg", "--help"], ["ifo"], ["ifo", "a", "b"], ["ifo", "-h"], ["plan"],
+                 ["plan", "a", "b"], ["plan", "--help"]):
         yield f"argv {' '.join(argv)}", Case(argv, status_only=True)
+    for command in ("vm", "compile", "plan"):
+        yield f"{command}, missing spec", Case([command, "nothing.json"])
+        yield f"{command}, a spec not JSON", Case([command, "spec.json"], {"spec.json": b"{"})
+    yield "vm, a spec broken on its third line", Case(["vm", "spec.json"], {
+        "spec.json": '{\n "programs": [[\n  {"i": "nop"} x]]}'.encode()})
+    yield "plan, a raw line break in a spec's string", Case(["plan", "spec.json"], {
+        "spec.json": '{"jobs": [{"parse_chapters": "\u00e9 0:00 A\n1:00 B"}]}'.encode()})
+    yield "plan, a long chapter list", Case(["plan", "spec.json"], spec(jobs=[{"parse_chapters": "\n".join(
+        f"{k // 60}:{k % 60:02d} \u4f1a\u8b70 {k} \\ \"q\"" for k in range(0, 3000, 7))}]))
+    yield "plan, a spec broken after Japanese", Case(["plan", "spec.json"], {
+        "spec.json": '{"jobs": [{"parse_time": "\u65e5\u672c"} }'.encode()})
+    yield "vmg, missing spec", Case(["vmg", "nothing.json", "VIDEO_TS"])
 
 
 # -- subpicture units, subtitles, menus and a title's buttons -------------------------------
@@ -558,6 +580,457 @@ def menu_cases(p, title, menu, wide):
         menus=[m, {**m, "entry": None, "still": "infinite", "up": 1}])
 
 
+# -- the virtual machine's programs (vm) ------------------------------------------------
+
+def I(name, *a, when=None, **k):
+    d = {"i": name, "a": list(a)}
+    if k:
+        d["k"] = k
+    if when is not None:
+        d["when"] = when
+    return d
+
+
+def C(a, op, b):
+    return {"a": a, "op": op, "b": b}
+
+
+def g(n):
+    return {"g": n}
+
+
+def s(n):
+    return {"s": n}
+
+
+def vm_cases():
+    def progs(name, *programs):
+        return f"vm, {name}", Case(["vm", "spec.json"], spec(programs=[list(p) for p in programs]))
+
+    # every instruction at its limits and past them
+    limits = {
+        "goto": [(1,), (255,), (0,), (256,)],
+        "link": [(1,), (2, 63), (16,), (4,), (17,), (1, 64), (13, 0)],
+        "link_pgcn": [(1,), (32767,), (0,), (32768,)],
+        "link_pttn": [(1,), (99, 63), (100,), (1, -1)],
+        "link_pgn": [(1,), (255, 1), (256,)],
+        "link_cn": [(1,), (255, 63), (0,)],
+        "jump_tt": [(1,), (99,), (100,)],
+        "jump_vts_tt": [(1,), (99,), (0,)],
+        "jump_vts_ptt": [(1, 1), (99, 1023), (100, 1), (1, 1024)],
+        "jump_ss_vmgm_menu": [(2,), (7,), (1,), (8,)],
+        "jump_ss_vmgm_pgc": [(1,), (32767,), (32768,)],
+        "jump_ss_vtsm": [(1, 1, 3), (99, 99, 7), (100, 1, 3), (1, 100, 3), (1, 1, 1)],
+        "call_ss_fp": [(), (0,), (255,), (256,)],
+        "call_ss_vmgm_menu": [(2,), (7, 0), (8,), (2, 256)],
+        "call_ss_vtsm_menu": [(3,), (3, 255), (1,)],
+        "call_ss_vmgm_pgc": [(1,), (32767, 7), (0,), (1, -1)],
+        "set_hl_btnn": [(0,), (1024,), (65535,), (65536,), (g(3),), (s(8),)],
+        "set_nvtmr": [(0, 1), (65535, 32767), (65536, 1), (10, 0), (g(1), 2), (s(1), 2)],
+        "set_gprmmd": [(0, 0), (15, 65535), (16, 0), (0, 65536), (3, g(4)), (3, s(4)), (-1, 0)],
+    }
+    for name, calls in limits.items():
+        yield progs(name, *([I(name, *a)] for a in calls))
+    yield progs("nop, exit, break, jump_ss_fp", [I("nop")], [I("exit")], [I("break_")], [I("jump_ss_fp")],
+                [I("nop"), I("exit"), I("break_"), I("jump_ss_fp")])
+    yield progs("set_gprm", *([I("set_gprm", r, op, v)] for r in (0, 15) for op in range(1, 12)
+                              for v in (0, 65535, g(1), s(3))))
+    yield progs("set_gprm out of range", [I("set_gprm", 16, 1, 0)], [I("set_gprm", 0, 0, 0)], [I("set_gprm", 0, 12, 0)],
+                [I("set_gprm", 0, 1, 65536)], [I("set_gprm", 0, 1, -1)], [I("set_gprm", -1, 1, 0)])
+    yield progs("set_stn", [I("set_stn", 1)], [I("set_stn", None, 3)], [I("set_stn", None, None, 2)],
+                [I("set_stn", 7, 127, 9)], [I("set_stn", 8)], [I("set_stn", None, 128)], [I("set_stn", None, None, 0)],
+                [I("set_stn", None, None, 10)], [I("set_stn")], [I("set_stn", None, None, None)],
+                [I("set_stn", g(1), g(2), g(3))], [I("set_stn", g(1), 2)], [I("set_stn", 1, g(2))],
+                [I("set_stn", s(1))], [I("set_stn", None, g(15))], [I("set_stn", audio=2, angle=g(1))],
+                [I("set_stn", subpicture=64)], [I("set_stn", angle=1)])
+    yield progs("keywords", [I("link", 1, button=5)], [I("link_pttn", pttn=3, button=2)],
+                [I("call_ss_vtsm_menu", menu=3, rsm_cell=0)], [I("set_gprmmd", 1, 2, counter=None)],
+                [I("set_gprmmd", 1, g(2), counter=1)], [I("set_gprmmd", 1, 2, counter=0)], [I("set_gprmmd", 1, 2, counter=7)],
+                [I("call_ss_fp", rsm_cell=9)], [I("link", subset=9)])
+    yield progs("arguments missing or too many", [I("jump_tt")], [I("jump_tt", 1, 2)], [I("link", 1, 2, 3)],
+                [I("set_gprm", 1, 1)], [I("link", button=3)], [I("jump_tt", 1, ttn=2)], [I("jump_tt", foo=1)],
+                [I("nop", 1)], [I("unknown")])
+    yield progs("odd values", [I("jump_tt", 1.0)], [I("jump_tt", True)], [I("jump_tt", 1.5)], [I("jump_tt", "x")],
+                [I("goto", 2.0)], [I("set_gprm", 1, 1, 3.0)], [I("link_pgcn", False)], [I("jump_tt", None)],
+                [I("set_hl_btnn", 1.0)], [I("set_stn", 1.0)], [I("set_gprmmd", 1, 2.5)])
+    yield progs("registers", [I("set_gprm", 1, 1, g(0))], [I("set_gprm", 1, 1, g(15))], [I("set_gprm", 1, 1, g(16))],
+                [I("set_gprm", 1, 1, g(-1))], [I("set_gprm", 1, 1, s(23))], [I("set_gprm", 1, 1, s(24))],
+                [I("set_gprm", 1, 1, s(-1))], [I("set_gprm", 1, 1, g(1.0))], [I("set_gprm", 1, 1, g("x"))])
+    # comparisons on each kind
+    for op in range(0, 9):
+        yield progs(f"comparison {op}", *([I(n, *a, when=C(g(1), op, b))] for n, a in (
+            ("nop", ()), ("goto", (3,)), ("link_pgcn", (2,)), ("jump_tt", (1,)), ("set_hl_btnn", (2048,)),
+            ("set_gprm", (2, 1, 5)), ("set_stn", (1,))) for b in (7, g(2), s(4))))
+    yield progs("comparison operands", [I("nop", when=C(5, 2, 1))], [I("nop", when=C(g(1), 2, 65535))],
+                [I("nop", when=C(g(1), 2, 65536))], [I("nop", when=C(g(1), 2, -1))], [I("nop", when=C(s(0), 2, s(23)))],
+                [I("nop", when=C("x", 2, 1))], [I("nop", when=C(g(1), 2, "x"))], [I("nop", when=C(g(1), 2.0, 1))],
+                [I("nop", when=C(g(1), 2, 1.5))], [I("nop", when=C(g(1), True, 1))])
+    yield progs("twice conditional", [I("nop", when=C(g(1), 2, 1)), I("nop")],
+                [{"if": C(g(1), 2, 1), "then": [I("nop", when=C(g(2), 2, 2))]}])
+    yield progs("set with a link compares", [I("set_gprm", 1, 1, 1), I("link_pgcn", 3)],
+                [{"if": C(g(1), 2, 1), "then": [I("set_gprm", 1, 1, 1), I("link_pgcn", 3)]}],
+                [{"if": C(g(1), 2, 1), "then": [I("set_stn", 1), I("link", 1)]}, I("exit")])
+    # folding
+    yield progs("folding", [I("set_gprm", 1, 1, 2), I("link_pgcn", 4)], [I("set_stn", 1), I("link_pttn", 2, 1)],
+                [I("set_gprmmd", 1, 2), I("link", 16)], [I("set_hl_btnn", 1024), I("link_cn", 3)],
+                [I("set_nvtmr", 5, 1), I("link_pgn", 2)], [I("set_gprm", 1, 1, 2), I("link_pgcn", 4), I("link_pgcn", 5)],
+                [I("set_gprm", 1, 1, 2), {"label": "x"}, I("link_pgcn", 4), {"goto": "x"}],
+                [I("set_gprm", 1, 1, 2, when=C(g(1), 2, 0)), I("link_pgcn", 4)],
+                [I("set_gprm", 1, 1, 2), I("link_pgcn", 4, when=C(g(1), 2, 0))],
+                [I("set_gprm", 1, 1, 2), I("jump_tt", 1)], [I("link_pgcn", 4), I("set_gprm", 1, 1, 2)],
+                [I("set_gprm", 1, 1, 2), I("set_gprm", 2, 1, 2), I("link_pgcn", 4)])
+    # If, Any, Label, Goto
+    c1, c2, c3 = C(g(1), 2, 1), C(g(2), 4, g(3)), C(s(8), 6, 2048)
+    yield progs("if", [{"if": c1, "then": [I("jump_tt", 1)]}], [{"if": c1, "then": [I("jump_tt", 1)], "else": [I("jump_tt", 2)]}],
+                [{"if": c1, "then": [I("set_gprm", 1, 1, 1), I("jump_tt", 1)]}],
+                [{"if": c1, "then": [I("set_gprm", 1, 1, 1)], "else": [I("set_gprm", 1, 1, 2)]}, I("exit")],
+                [{"if": [c1, c2], "then": [I("jump_tt", 1)]}], [{"if": [c1, c2, c3], "then": [I("jump_tt", 1)], "else": [I("exit")]}],
+                [{"if": [], "then": [I("jump_tt", 1)]}], [{"if": c1, "then": []}], [{"if": c1, "then": [], "else": [I("exit")]}],
+                [{"if": c1, "then": [{"if": c2, "then": [I("jump_tt", 1)], "else": [I("jump_tt", 2)]}],
+                  "else": [{"if": c3, "then": [I("jump_tt", 3)]}]}],
+                [{"if": C(g(1), 1, 4), "then": [I("jump_tt", 1)]}], [{"if": C(g(1), 1, 4), "then": [I("jump_tt", 1), I("exit")]}],
+                [{"if": [C(g(1), 1, 4)], "then": [I("jump_tt", 1)]}],
+                [{"if": C(g(1), 2, 1), "then": [I("jump_tt", 1)]}, {"if": C(g(1), 2, 2), "then": [I("jump_tt", 2)]}],
+                [{"if": c1, "then": [I("link_pgcn", 2)], "else": [I("exit")]}],
+                [{"if": c1, "then": [I("set_gprm", 1, 1, 1), I("link_pgcn", 2)], "else": [I("exit")]}],
+                [{"if": c1, "then": [I("link_pgcn", 2, when=c2)], "else": [I("exit")]}])
+    yield progs("any", [{"any": [c1, c2], "then": [I("jump_tt", 1)]}], [{"any": [c1], "then": [I("jump_tt", 1)]}],
+                [{"any": [c1, c2, c3], "then": [I("jump_tt", 1)], "else": [I("jump_tt", 2)]}],
+                [{"any": [], "then": [I("jump_tt", 1)]}], [{"any": [c1, C(g(1), 1, 3)], "then": [I("exit")]}],
+                [{"any": [C(g(1), 1, 3), c1], "then": [I("exit")]}],
+                [{"any": [c1, c2], "then": [{"any": [c3, c1], "then": [I("nop")]}], "else": [I("exit")]}])
+    yield progs("labels", [{"label": "a"}, I("nop"), {"goto": "a"}], [{"goto": "end"}, I("nop"), {"label": "end"}],
+                [{"goto": "a", "when": c1}, I("exit"), {"label": "a"}, I("jump_tt", 1)], [{"goto": "nowhere"}],
+                [{"goto": 3}, {"label": 3}], [{"label": "a"}, {"label": "a"}, {"goto": "a"}],
+                [{"label": "a"}, I("nop"), {"label": "a"}, {"goto": "a"}], [{"goto": "x", "when": C(g(1), 1, 2)}, {"label": "x"}],
+                [{"goto": True}], [{"label": 1.5}], [{"goto": "日本"}], [{"label": None}, {"goto": None}])
+    yield progs("128 commands", [I("nop")] * 128, [I("nop")] * 129, [I("nop")] * 127 + [{"goto": "e"}, {"label": "e"}],
+                [I("nop")] * 126 + [{"goto": "e"}, {"label": "e"}], [{"goto": "a"}] + [I("nop")] * 125 + [{"label": "a"}, I("exit")],
+                [{"label": "top"}] + [{"if": C(g(k % 16), 2, k), "then": [I("set_gprm", k % 16, 3, 1), I("link_pgcn", k + 1)]}
+                                      for k in range(64)])
+    yield progs("empty", [], [{"label": "a"}], [{"if": c1, "then": [], "else": []}])
+
+
+# -- dvdauthor's command language (lang) -------------------------------------------------
+
+DISC = {"titles": [[1, 1, 1], [1, 2, 2], [2, 1, 3], [2, 2, 4], [3, 1, 5], [2, 128, 6]],
+        "vmgm": {"count": 2, "entries": {"title": 1, "root": 2}},
+        "titlesets": {"1": {"count": 3, "entries": {"root": 1, "ptt": 2, "audio": 3}},
+                      "2": {"count": 1, "entries": {"root": 1}}, "3": {"count": 0, "entries": {}}}}
+DOMAINS = (("fp", 0), ("vmgm", 0), ("vtsm", 1), ("vts", 1), ("vtsm", 2), ("vts", 3))
+ASSIGNS = (
+    "g0 = 5;", "g15 = 65535;", "g1 = 65536;", "g16 = 1;", "g1 = g2;", "g1 = s8;", "g1 = s0;", "g1 = s24;",
+    "g1 = sx;", "g1 += 3;", "g1 -= 3;", "g1 *= 3;", "g1 /= 3;", "g1 %= 3;", "g1 &= 3;", "g1 |= 3;", "g1 ^= 3;",
+    "g1 += g2;", "g1 = g1 + 3;", "g1 = g1 - g2;", "g1 = g1 * s1;", "g1 = g1 / 2;", "g1 = g1 % 2;", "g1 = g1 & 2;",
+    "g1 = g1 | 2;", "g1 = g1 ^ 2;", "g1 = g2 + 3;", "g1 = 3 + g1;", "g1 = g1 + g1 + 1;", "g1 = random(5);",
+    "g1 = random(g2);", "g1 = random(0);", "g1 = random(65536);", "g1 = random(;", "g1 = random 5;",
+    "g1 = button;", "g1 = audio;", "g1 = subtitle; g2 = angle;", "g1 == 3;", "g1 = ;", "g1 = (3);", "g1 = -1;",
+    "g1 = 99999999999999999999999999;", "g1 += g1 + 1;", "g1 = 0007;", "g01 = 1;", "s1 = 1;", "gx = 1;",
+    "audio = 1;", "audio = 1; subtitle = 65;", "audio = 1; subtitle = 65; angle = 2;", "audio = 1; audio = 2;",
+    "subtitle = g3; angle = g4;", "audio = 1; subtitle = g2;", "audio += 1;", "subtitle = 1; audio -= 1;",
+    "button = 1024;", "button = g5;", "button += 1;", "button = s8;", "audio = 8;", "angle = 0;", "angle = 10;",
+    "subtitle = 128;", "audio = 1; g1 = 2; subtitle = 3;", "audio = 1; button = 2048; angle = 1;",
+    "angle = 1; subtitle = 2; audio = 3; angle = 4;", "audio = s1;", "button = g1 + 1;")
+CONDS = (
+    "if (g1 == 1) g2 = 1;", "if (g1 != 1) g2 = 1;", "if (g1 >= 1) g2 = 1;", "if (g1 > 1) g2 = 1;",
+    "if (g1 <= 1) g2 = 1;", "if (g1 < 1) g2 = 1;", "if (g1 eq 1) g2 = 1;", "if (g1 ne g3) g2 = 1;",
+    "if (g1 ge s8) g2 = 1;", "if (g1 gt 1) g2 = 1;", "if (g1 le 1) g2 = 1;", "if (g1 lt 1) g2 = 1;",
+    "if (1 == g1) g2 = 1;", "if (3 < g1) g2 = 1;", "if (3 >= button) g2 = 1;", "if (1 == 2) g2 = 1;",
+    "if (g1 == g2 + 1) g2 = 1;", "if (g1 == 65536) g2 = 1;", "if (g1 == 1 and g2 == 2) g3 = 1;",
+    "if (g1 == 1 or g2 == 2) g3 = 1;", "if (g1 == 1 or g2 == 2 or g4 > 7) g3 = 1; else g3 = 2;",
+    "if ((g1 == 1 or g2 == 2) and g3 == 3) g3 = 1;", "if (g1 == 1 or (g2 == 2 and g3 == 3)) g3 = 1;",
+    "if ((g1 == 1)) { g2 = 1; }", "if (g1 == 1) { g2 = 1; g3 = 2; } else { g2 = 2; g3 = 1; }",
+    "if (g1) g2 = 1;", "if (g1 == 1 || g2 == 2) g3 = 1;", "if (g1 == 1 && g2 == 2) g3 = 1;",
+    "if g1 == 1 g2 = 1;", "if (g1 == 1) { g2 = 1;", "if (g1 == 1) {} else g2 = 1;",
+    "if (g1 == 1) if (g2 == 2) g3 = 1; else g3 = 2;", "if (g1 == 1) g2 = 1; else if (g1 == 2) g2 = 2; else g2 = 3;",
+    "if (g1 == 1) exit; g2 = 3;", "if (g1 == 1 and g2 == 2 and g3 == 3) exit; else break;",
+    "if (g1 = 1) exit;", "if (g1 == 1) else exit;", "if (s8 == 1024) button = 2048;")
+WORDS = ("resume;", "exit;", "break;", "exit; g1 = 1;", "resume; jump title 1;", "break; g1 = 1;", "exit",
+         "", "   ", "g1 = 1", "g1 = 1;;", "g1 = 1; @", "{ g1 = 1; }", "g1 = \u0661;", "g\u0661 = 1;",
+         "\u65e5\u672c = 1;", "jump title \u0662;", "\u3000g1 = 1;\u3000", "g1\u00a0=\u00a01;", "g1 = 1;\n\tg2 = 2;\r\n",
+         "g1 = 1; # c", "g1=1;g2=2;", "g1 = 12345678901234567890123;", "jump title 1; exit;", "g1 = 1 ; ;",
+         "if(g1==1)g2=1;else{g2=2;}", "g1 = 1 2;", "g1 = 0x10;", "g1 = 1_000;", "random = 1;")
+JUMPS = (
+    "jump title 1;", "jump title 3;", "jump title 2 chapter 3;", "jump title 3 chapter 2;", "jump title 9;",
+    "jump title 6 chapter 1;", "jump title;", "jump title x;", "jump titleset 2 title 1;",
+    "jump titleset 2 title 2 chapter 5;", "jump titleset 1 title 1 chapter 2;", "jump titleset 9 title 1;",
+    "jump titleset 2 title 3;", "jump titleset 2 title 128 chapter 1;", "jump titleset 2 title 1 chapter 300;",
+    "jump titleset 2 menu;", "jump titleset 2 menu entry ptt;", "jump titleset 2 menu entry bogus;",
+    "jump titleset 2 menu entry;", "jump titleset 2;", "jump titleset 2 chapter 1;", "jump titleset 100 menu;",
+    "jump menu;", "jump menu 2;", "jump menu 0;", "jump menu entry audio;", "jump menu entry title;", "jump menu entry;",
+    "jump menu entry bogus;", "jump menu x;", "jump vmgm menu;", "jump vmgm menu 2;", "jump vmgm menu entry root;",
+    "jump vmgm menu entry;", "jump vmgm menu entry ptt;", "jump vmgm title;", "jump vmgm;", "jump fpc;", "jump fpc now;",
+    "jump cell 3;", "jump cell;", "jump program 2;", "jump chapter 4;", "jump chapter 100;", "jump next pgc;",
+    "jump prev pgc;", "jump pgc top;", "jump pgc tail;", "jump up pgc;", "jump next program;", "jump prev program;",
+    "jump program top;", "jump next cell;", "jump prev cell;", "jump cell top;", "jump next;", "jump;",
+    "jump title 1 2;", "jump nowhere;", "jump title 1 chapter;", "jump title 3 chapter 0;", "jump title 1 chapter 1024;",
+    "jump title 0;", "jump title 100000000000000000000;", "g1 = 3; jump menu 2;", "g1 = 3; jump title 1;",
+    "audio = 1; jump cell 1;", "jump titleset 1 title 2;", "jump titleset 3 title 1 chapter 2;")
+CALLS = ("call menu;", "call menu entry ptt;", "call menu entry root resume 3;", "call menu resume 0;",
+         "call menu resume 256;", "call menu resume x;", "call vmgm menu;", "call vmgm menu 2;",
+         "call vmgm menu 2 resume 5;", "call vmgm menu entry title;", "call vmgm menu entry bogus;", "call vmgm;",
+         "call vmgm menu 2 x;", "call vmgm menu entry title x;", "call fpc;", "call fpc resume 2;", "call title 1;",
+         "call;", "call menu entry;", "call menu resume;", "call vmgm menu 0;", "call menu entry audio resume 255;",
+         "call resume 2;", "g1 = 1; call menu;")
+
+
+def compile_cases():
+    def disc(name, jobs, d=DISC):
+        return f"compile, {name}", Case(["compile", "spec.json"], spec(disc=d, jobs=jobs))
+
+    def texts(texts, domains=DOMAINS, after=()):
+        return [{"text": t, "domain": dm, "vts": v} for t in texts for dm, v in domains] + list(after)
+
+    pads = [{"vmgm_pads": True}] + [{"vts_pad": v} for v in (1, 2, 3, 9)]
+    for k in range(0, len(ASSIGNS), 12):
+        yield disc(f"assignments {k}", texts(ASSIGNS[k:k + 12], DOMAINS[1:4]))
+    for k in range(0, len(CONDS), 10):
+        yield disc(f"conditions {k}", texts(CONDS[k:k + 10], DOMAINS[2:4]))
+    for k in range(0, len(WORDS), 10):
+        yield disc(f"words and text {k}", texts(WORDS[k:k + 10], DOMAINS[2:3]))
+    for k in range(0, len(JUMPS), 8):
+        yield disc(f"jumps {k}", texts(JUMPS[k:k + 8], after=pads))
+    for k in range(0, len(CALLS), 8):
+        yield disc(f"calls {k}", texts(CALLS[k:k + 8], after=pads))
+    yield disc("domains", [{"text": "exit;", "domain": d, "vts": v} for d, v in (
+        ("bogus", 0), ("vtsm", 9), ("vts", 0), ("fp", 9), ("vmgm", 3), ("VTSM", 1), ("vtsm", True))])
+    yield disc("an empty disc", texts(("jump menu;", "jump title 1;", "jump vmgm menu;", "jump titleset 1 menu;"),
+                                      (("fp", 0), ("vmgm", 0))) + pads, {})
+    yield disc("a disc without a video manager menu", texts(
+        ("jump menu;", "jump title 3 chapter 2;", "jump titleset 2 title 1;"), DOMAINS) + pads,
+        {**DISC, "vmgm": None})
+    # pads: jumps across titlesets, in order, more than one pad chain's worth
+    many = {"titles": [[1, 1, 1]] + [[2, k, k + 1] for k in range(1, 41)] + [[3, 1, 42]],
+            "vmgm": {"count": 3, "entries": {"root": 3}},
+            "titlesets": {"1": {"count": 1, "entries": {"root": 1}}, "2": {"count": 2, "entries": {"ptt": 2}},
+                          "3": {"count": 1, "entries": {"root": 1, "ptt": 1}}}}
+    jumps = [{"text": f"jump titleset 2 title {k} chapter {k % 4};", "domain": "vtsm", "vts": 1} for k in range(1, 41)]
+    yield disc("41 targets through the pads", jumps + [
+        {"text": "jump titleset 2 title 3 chapter 3;", "domain": "vts", "vts": 1},
+        {"text": "jump titleset 3 title 1;", "domain": "vts", "vts": 1},
+        {"text": "jump title 42 chapter 2;", "domain": "vmgm"}, {"text": "jump title 5 chapter 9;", "domain": "fp"}]
+        + pads + [{"vts_pad": 2}], many)
+    yield disc("30 targets", jumps[:30] + pads, many)
+    yield disc("31 targets", jumps[:31] + pads, many)
+    yield disc("pads before any jump", pads)
+    yield disc("pads twice", texts(("jump titleset 2 title 2 chapter 5;",), DOMAINS) + pads + pads)
+    # a menu's buttons
+    def menu(buttons, post="", domain="vtsm", vts=1):
+        return {"buttons": buttons, "post": post, "domain": domain, "vts": vts}
+    yield disc("menus", [
+        menu(["jump title 1;", "jump title 2;", "jump menu 2;"]),
+        menu(["jump title 1;", "g1 = 3; jump title 2;"], "jump menu 1;"),
+        menu(["jump title 1;", "g1 = 3; jump title 2;"], "jump title 1;"),
+        menu(["g1 = 3; jump title 2;"], "jump menu entry audio;"),
+        menu(["g1 = 3; jump title 2;", "audio = 1; g2 = 1; jump title 1 chapter 2;", "exit;"], "jump menu 1;"),
+        menu(["g1 = 3; jump title 2;"], "g1 = 1;"),
+        menu(["g1 = 3; jump title 2;"], "g1 = 1; exit;"),
+        menu(["g1 = 3; jump title 2;"]),
+        menu(["", "jump title 1;"]),
+        menu([""], "exit;"),
+        menu([]),
+        menu([], "g1 = 2;"),
+        menu(["if (g1 == 1) jump title 1; else jump title 2;"], "jump menu 1;"),
+        menu(["if (g1 == 1) jump title 1;"], "exit;"),
+        menu(["jump titleset 2 title 1;", "jump titleset 2 title 2 chapter 3;"], "exit;"),
+        menu(["jump title 3;", "jump title 4 chapter 2;", "g1 = 1; jump menu 2;"], "jump menu 1;", "vmgm", 0),
+        menu(["jump title 1;", "g1 = 1; jump title 2;"], "call menu;", "vts", 1),
+        menu(["jump title 1;", "g1 = 1; jump title 2;"], "resume;", "vts", 1),
+        menu(["jump title 1;"], "", "fp", 0),
+        menu(["jump title 1;"], "", "bogus", 0),
+        menu(["jump title 1;"], "", "vtsm", 9),
+        menu(["jump nowhere;"]),
+        menu(["jump title 1;"], "jump nowhere;"),
+        menu(["g1 = 1; jump title 1;"] * 40, "exit;"),
+        menu(["g1 = 1; g2 = 2; g3 = 3; g4 = 4; jump title 1;"] * 25, "exit;"),
+        menu(["g1 = 1; g2 = 2; g3 = 3; g4 = 4; jump title 1;"] * 26, "exit;"),
+    ] + pads)
+
+
+# -- a programme's bitrate plan (plan) -----------------------------------------------------
+
+TIMES = ("0", "0.5", "1:00", "1:2", "01:02:03", "1:60", "1:59:59.999", "100:00:00", "0:61", "1:61:00", "61:00",
+         "  5  ", "-1", "inf", "nan", "-inf", "1e3", "1E5", "1e400", "1_000", "1__0", "_1", "abc", "", "1:2:3:4",
+         "\u0663:\u0660\u0665", "\uff11:\uff10\uff15", "1.5:00", "1:00.5.5", "0x10", "+5", " 1:00 ", "\u30001:00",
+         "1:00\u00a0", "00000000000000000000001:00:00", "99999999999999999999999:00:00", "9" * 400 + ":00:00",
+         "1:00:00.12345678901234567890", "infinity", "-0", "-0.0", "1:00:", ":00", "1::00", "1:00:00:", "123:45",
+         "0:5.", "0:.5", "1:005", "\u0661\u0662", "1\u00b2", "\u2167", "5\n", "1:0\u0660", "3.14159265358979323846")
+CHAPTER_TEXTS = (
+    "0:00 Opening\n1:05:30 Panel", "0:00 Opening\r\n# c\r\n\r\n1:05:30 Panel  ", "1:00 A\x0b2:00 B\x0c3:00 C",
+    "1:00 A\x1c2:00 B\x1d3:00 C\x1e4:00 D\x855:00 E\u20286:00 F\u20297:00 G", "0:00", "0:00  Two  spaces",
+    "0:00\tTab", "bad line", "0:00 \u958b\u4f1a\n0:30 \u4f11\u61a9", "1:00 'quote'", "1:00 a\"b'c", "  # only a comment",
+    "", "\n\n", "0:00 A\n0:00 B", "2:00 A\n1:00 B", "0:00 A\n1:00:00:00 B", "#0:00 hidden\n5 five", "0 zero\n1e2 hundred",
+    "0:00 a\\b", "0:00 \x7f\x00", "0:00 \u200b")
+
+
+def plan_cases():
+    def jobs(name, *js):
+        return f"plan, {name}", Case(["plan", "spec.json"], spec(jobs=list(js)))
+
+    for k in range(0, len(TIMES), 10):
+        yield jobs(f"parse_time {k}", *({"parse_time": t} for t in TIMES[k:k + 10]))
+    yield jobs("parse_chapters", *({"parse_chapters": t} for t in CHAPTER_TEXTS))
+    yield jobs("chapter texts", *({"chapters": t, "duration": 30000} for t in CHAPTER_TEXTS))
+    d = 7200
+    yield jobs("durations", *({"chapters": [], "duration": v} for v in (
+        7200, 7200.5, "7200", " 7200 ", "abc", 0, -1, "inf", "nan", "-inf", 1e-320, 5e-324, 1e-300, 1e300, 1.7e308,
+        True, False, 1, 0.5, 30000, 60000, 1e30, None, [1], "1_0", "\u0661\u0662\u0660")))
+    yield jobs("discs", *({"chapters": [0, 600], "duration": dur, "disc": disc} for dur in (3600, 7200, 30000, 90000)
+                          for disc in ("auto", "dvd5", "dvd9", "bogus", "DVD5", None, 5, "")))
+    yield jobs("sound", *({"chapters": [], "duration": d, **kw} for kw in (
+        {"audio": 0}, {"audio": 448000}, {"audio": 192000.0}, {"audio": -1}, {"audio": 1e7}, {"audio": 9_000_000},
+        {"audio_tracks": 0}, {"audio_tracks": 2}, {"audio_tracks": 8}, {"audio_tracks": -1}, {"audio_tracks": 1.5},
+        {"subtitles": 10000}, {"subtitles": -1}, {"subtitles": 0.5}, {"audio": 448000, "audio_tracks": 8},
+        {"audio": 1_500_000, "audio_tracks": 6}, {"audio": 1_000_000, "audio_tracks": 8, "subtitles": 1})))
+    yield jobs("floors", *({"chapters": [], "duration": dur, "floor": f} for dur in (3600, 20000) for f in (
+        0, 1, 9_800_000, 9_800_001, 9.8e6, 3e6, 8e6, 9_704_663, 9_704_664, 9.75e6, 3_500_000.5, -5)))
+    yield jobs("reserves and margins", *({"chapters": [], "duration": dur, **kw} for dur in (3600, 20000) for kw in (
+        {"reserve": 0}, {"reserve": 4.8e9}, {"reserve": 4_700_372_992}, {"reserve": 4_700_372_993}, {"reserve": 9e9},
+        {"reserve": -1}, {"reserve": 1.5}, {"margin": 0}, {"margin": 0.5}, {"margin": 1}, {"margin": 0.999999},
+        {"margin": -0.1}, {"margin": 1e-17}, {"reserve": 4.8e9, "disc": "dvd5"}, {"reserve": 9e9, "disc": "dvd9"},
+        {"reserve": 4.8e9, "margin": 0.5})))
+    yield jobs("chapter lists", *({"chapters": c, "duration": 3600} for c in (
+        [0, 600, 1200], [600], [], [0, 0], [0, -1], [[0, "A"], [60, "B"]], [["1:00", "B"]], [[1, "x", 2]], ["1:00"],
+        ["ab"], ["a1"], [None], [[None, "x"]], [True], [0, 0.5, 0.9], [0, 3599.5], [3600], [0, 3600], [0, 1e300],
+        [[0, 1]], [[0, None]], [["", "x"]], [["x", "y"]], [[0.25, "q"], 0.75, ["2:00", "two"]], [0.5], [0.0],
+        [-0.0], [[1e-320, "tiny"]], list(range(0, 990, 10)), list(range(0, 1000, 10)), list(range(10, 1000, 10)),
+        [[0, "\u958b\u4f1a"], [60, "a'b"], [120, "a\"b"], [180, "a'b\"c"], [240, "\x00\u200b\n"]],
+        [[5, ""], [10, "  padded  "]], 5, 2.5, None, "0:00 A\n1:00 B", [[0, "A"], [0, "B"]])))
+    yield jobs("chapters and the summary", *({"chapters": c, "duration": dur} for c, dur in (
+        ([0, 1, 2], 2.5), ([0, 1, 2], 3), ([0, 0.4], 100), ([0, 0.4999], 100), ([59.5, 3599.5], 3600),
+        ([0, 1.5, 3599.4], 3599.9), ([[0, "end"]], 0.5), ([0, 86399.5], 86400), ([0, 359999.5], 360000))))
+    yield jobs("auto between the discs", *({"chapters": [], "duration": dur, "floor": 3_500_000}
+                                           for dur in (9000, 9600, 9676, 9677, 9700, 17000, 17600, 17700, 18000)))
+    yield jobs("an empty job", {})
+
+
+# -- the video manager (vmg) and reading the IFOs back (ifo) ------------------------------
+
+def vmg_cases(p, title, menu, small):
+    """Discs: titlesets of `title`, menus over `menu`, many titles of `small`."""
+    def disc(name, titlesets, **kw):
+        return f"vmg, {name}", Case(["vmg", "spec.json", "VIDEO_TS"], spec(titlesets=titlesets, **kw))
+
+    t = {"stream": p(title)}
+    m = {"stream": p(menu), "buttons": buttons(), "entry": "title"}
+    tm = {"stream": p(menu), "buttons": buttons(), "entry": "root"}
+    one = [{"titles": [t]}]
+    yield disc("one title", one)
+    yield disc("one title, chapters", [{"titles": [{**t, "chapters": [0, 0.5, 1.0]}]}])
+    yield disc("a titleset's menus", [{"titles": [t], "menus": [tm]}])
+    yield disc("a title menu", one, menus=[m])
+    yield disc("a title menu and a titleset's menus", [{"titles": [t, t], "menus": [tm]}], menus=[m, {**m, "entry": None}])
+    yield disc("menus of commands alone", one, menus=[{"stream": None, "pre": ["3002000000010000"], "entry": "title"}])
+    yield disc("a menu without an entry", one, menus=[{**m, "entry": None}])
+    yield disc("a root menu in the VMG", one, menus=[{**m, "entry": "root"}])
+    yield disc("a ptt menu in the VMG", one, menus=[{**m, "entry": "ptt"}])
+    yield disc("a menu still and cells", one, menus=[{**m, "still": "infinite", "cells": [0, 0.5]}])
+    yield disc("first play given", one, first_play=["3002000000010000", "0000000000000000"])
+    yield disc("first play empty", one, first_play=[])
+    yield disc("first play of 128", one, first_play=["0000000000000000"] * 127 + ["3002000000010000"])
+    yield disc("first play of 129", one, first_play=["0000000000000000"] * 129)
+    yield disc("first play of 7 bytes", one, first_play=["30020000000100"])
+    yield disc("no titlesets", [])
+    yield disc("a titleset numbered 2", [{"vts": 2, "titles": [t]}])
+    yield disc("titlesets out of order", [{"vts": 1, "titles": [t]}, {"vts": 3, "titles": [t]}])
+    for prov in ("", "\u3076\u3044", "x" * 40, "caf\u00e9 \u00e9t\u00e9", "a\x00b", "x" * 31 + "\u00e9"):
+        yield disc(f"provider {prov!r}", one, provider=prov)
+    for pal in (True, False, None):
+        yield disc(f"pal {pal}", one, menus=[m], pal=pal)
+    for lang in ("ja", None, "jpn", ""):
+        yield disc(f"language {lang!r}", one, menus=[m], language=lang)
+    yield disc("no pan-scan", one, menus=[m], pan_scan=False)
+    yield disc("no letterbox", one, menus=[m], letterbox=False)
+    yield disc("neither", one, menus=[m], pan_scan=False, letterbox=False)
+    for n in (2, 3, 4):
+        yield disc(f"{n} titlesets", [{"vts": k, "titles": [t] * k} for k in range(1, n + 1)], menus=[m])
+    yield disc("titles with uops", [{"titles": [{**t, "uops": u} for u in (0, 1, 2, 3, 7)]}])
+    yield disc("99 titles", [{"titles": [{"stream": p(small)}] * 50}, {"vts": 2, "titles": [{"stream": p(small)}] * 49}])
+    yield disc("100 titles", [{"titles": [{"stream": p(small)}] * 50}, {"vts": 2, "titles": [{"stream": p(small)}] * 50}])
+    yield disc("a missing stream", [{"titles": [{"stream": p("nothing.mpg")}]}])
+    yield disc("a missing menu stream", one, menus=[{**m, "stream": p("nothing.mpg")}])
+    yield "vmg, out into a file", Case(["vmg", "spec.json", "spec.json"], spec(titlesets=one))
+
+
+def ifo_folder(p, title, menu):
+    """The IFO files vtskit writes for a disc of three titlesets."""
+    with tempfile.TemporaryDirectory(prefix="vtskit-parity-ifo-") as tmp:
+        out = os.path.join(tmp, "VIDEO_TS")
+        sets = []
+        for vts, titles in ((1, [{"stream": p(title), "chapters": [0, 0.5, 1.0]}]),
+                            (2, [{"stream": p(title)}, {"stream": p(title), "chapters": [0, 0.7]}]),
+                            (3, [{"parts": [p(title), p(title)], "chapters": [0, 0.4, 1.5, 2.0]}])):
+            spec_ = {"vts": vts, "titles": titles}
+            if vts == 2:
+                spec_["menus"] = [{"stream": p(menu), "buttons": buttons(), "entry": "root"}]
+            sets.append(parity_cli._titleset(spec_, out))
+        vmg.write(out, sets)
+        return {n: Path(out, n).read_bytes() for n in sorted(os.listdir(out)) if n.endswith(".IFO")}
+
+
+def ifo_cases(p, title, menu):
+    files = ifo_folder(p, title, menu)
+
+    def folder(name, changes=(), **kw):
+        f = dict(files)
+        f.update(kw)
+        for n, fn in changes:
+            f[n] = fn(f[n])
+        return f"ifo, {name}", Case(["ifo", "VIDEO_TS"], {f"VIDEO_TS/{n}": b for n, b in f.items() if b is not None})
+
+    def put(o, fmt, *v):
+        def change(b):
+            b = bytearray(b)
+            struct.pack_into(fmt, b, o, *v)
+            return bytes(b)
+        return change
+
+    vts = files["VTS_01_0.IFO"]
+    ptt = struct.unpack_from(">I", vts, 0xC8)[0] * 2048
+    pgcit = struct.unpack_from(">I", vts, 0xCC)[0] * 2048
+    first = ptt + struct.unpack_from(">I", vts, ptt + 8)[0]
+    pgc = pgcit + struct.unpack_from(">I", vts, pgcit + 12)[0]
+    tt = struct.unpack_from(">I", files["VIDEO_TS.IFO"], 0xC4)[0] * 2048
+    V, T = "VIDEO_TS.IFO", "VTS_01_0.IFO"
+    yield folder("a disc of three titlesets")
+    yield folder("no VIDEO_TS.IFO", **{V: None})
+    yield folder("VIDEO_TS.IFO not a VMG", [(V, lambda b: b"DVDVIDEO-VTS" + b[12:])])
+    yield folder("VIDEO_TS.IFO empty", **{V: b""})
+    for n in (12, 0xC8, 0xCA, 0xC9, 2048, tt + 4, tt + 8, tt + 19, tt + 20):
+        yield folder(f"VIDEO_TS.IFO cut at {n}", [(V, lambda b, n=n: b[:n])])
+    yield folder("the title table outside", [(V, put(0xC4, ">I", 1000))])
+    yield folder("a title table of 300 titles", [(V, put(tt, ">H", 300))])
+    yield folder("a title table of no titles", [(V, put(tt, ">H", 0))])
+    yield folder("a title in titleset 0", [(V, put(tt + 8 + 6, ">B", 0))])
+    yield folder("a title in titleset 100", [(V, put(tt + 8 + 6, ">B", 100))])
+    yield folder("a title in titleset 4", [(V, put(tt + 8 + 12 + 6, ">B", 4))])
+    yield folder("a start sector of 2**32 - 1", [(V, put(tt + 8 + 8, ">I", 0xFFFFFFFF))])
+    yield folder("VTS_02_0.IFO missing", **{"VTS_02_0.IFO": None})
+    yield folder("VTS_01_0.IFO not a VTS", [(T, lambda b: b"DVDVIDEO-VMG" + b[12:])])
+    for n in (12, 0xC4, 0xC7, 0xC8, 0xCB, 0xCF, 0xD0, ptt + 6, ptt + 12, first + 2, pgcit + 10, pgcit + 16, pgc + 0xE8,
+              pgc + 0xEC, len(vts) - 1):
+        yield folder(f"VTS_01_0.IFO cut at {n}", [(T, lambda b, n=n: b[:n])])
+    yield folder("the chapter table outside", [(T, put(0xC8, ">I", 10000))])
+    yield folder("the program chain table outside", [(T, put(0xCC, ">I", 10000))])
+    yield folder("a chapter of program chain 0", [(T, put(first, ">H", 0))])
+    yield folder("a chapter of program 0", [(T, put(first + 2, ">H", 0))])
+    yield folder("a chapter of program chain 9", [(T, put(first, ">H", 9))])
+    yield folder("a chapter of program chain 2000", [(T, put(first, ">H", 2000))])
+    yield folder("a chapter of program 300", [(T, put(first + 2, ">H", 300))])
+    yield folder("a program entering cell 0", [(T, put(pgc + struct.unpack_from(">H", vts, pgc + 0xE6)[0], ">B", 0))])
+    yield folder("a program entering cell 255", [(T, put(pgc + struct.unpack_from(">H", vts, pgc + 0xE6)[0], ">B", 255))])
+    yield folder("a chapter table of 50 titles", [(T, put(ptt, ">H", 50))])
+    yield folder("a chapter table ending early", [(T, put(ptt + 4, ">I", 9))])
+    yield folder("a chapter table ending late", [(T, put(ptt + 4, ">I", 0xFFFF))])
+    yield folder("title VOBs at 2**32 - 1", [(T, put(0xC4, ">I", 0xFFFFFFFF))])
+    yield folder("other files", **{"VTS_01_1.VOB": b"x", "vts_01_0.ifo": b"x", "VTS_0.IFO": b"DVDVIDEO-VTS",
+                                   "VTS_XX_0.IFO": files[T], "VTS_09_0.IFO": b"", "VIDEO_TS.BUP": b"x"})
+    yield folder("only titleset IFOs", **{V: None, "VTS_09_0.IFO": b"junk"})
+    yield "ifo, an empty folder", Case(["ifo", "VIDEO_TS"], {"VIDEO_TS/x": b""})
+    yield "ifo, no folder", Case(["ifo", "VIDEO_TS"])
+    yield "ifo, a file", Case(["ifo", "VIDEO_TS"], {"VIDEO_TS": b"x"})
+
+
 @unittest.skipUnless(CARGO, "needs cargo (the Rust toolchain)")
 class TestSynthetic(Parity):
     def test_cases(self):
@@ -565,7 +1038,7 @@ class TestSynthetic(Parity):
             fx = Path(tmp)
             names = synthetic_fixtures(fx)
             n = self.run_cases(synthetic_cases(fx, names))
-        self.assertGreater(n, 350)
+        self.assertGreater(n, 550)
 
 
 # -- streams like oncemore's, made with ffmpeg ------------------------------------------------
@@ -657,6 +1130,29 @@ def ffmpeg_cases(fx):
     yield "titleset menus, 16:9 menu over 4:3 titles (ffmpeg)", ts({"stream": p("ntsc.mpg")}, menus=[m])
     yield "titleset menus, PAL menu over NTSC titles (ffmpeg)", ts({"stream": p("ntsc.mpg")},
                                                                    menus=[{**m, "stream": p("pal.mpg")}])
+    # discs: the video manager over them, and the IFOs read back
+    title = {"stream": p("ntsc.mpg"), "chapters": [0, 2, 4]}
+    vmenu = {"stream": p("menu43.mpg"), "buttons": buttons(3), "entry": "title"}
+
+    def disc(name, titlesets, **kw):
+        return f"vmg, {name} (ffmpeg)", Case(["vmg", "spec.json", "VIDEO_TS"], spec(titlesets=titlesets, **kw))
+
+    yield disc("one title", [{"titles": [title]}])
+    yield disc("a title menu", [{"titles": [title]}], menus=[vmenu])
+    yield disc("a 16:9 title menu", [{"titles": [title]}], menus=[{**vmenu, "stream": p("menu169.mpg")}])
+    yield disc("a titleset's menus", [{"titles": [title], "menus": [{**m, "entry": "root"}]}])
+    yield disc("PAL", [{"titles": [{"stream": p("pal.mpg")}]}])
+    yield disc("PAL with a menu", [{"titles": [{"stream": p("pal.mpg")}]}], menus=[vmenu])
+    yield disc("PAL, said NTSC", [{"titles": [{"stream": p("pal.mpg")}]}], menus=[vmenu], pal=False)
+    yield disc("subtitles, angles and menus", [
+        {"titles": [{"stream": p("subs.mpg"), "subpictures": [{"lang": "en"}, {"lang": "en", "content": "forced"}]}],
+         "menus": [{**m, "entry": "root"}]},
+        {"vts": 2, "titles": [{"parts": [{"angles": [p("angle_red.mpg"), p("angle_green.mpg")]}], "chapters": [0, 3]},
+                              {"stream": p("two.mpg"), "audio": [{"lang": "en"}, {"lang": "ja"}]}]},
+        {"vts": 3, "titles": [{"stream": p("lpcm16.mpg")}]}], menus=[vmenu, {**vmenu, "entry": None}],
+        provider="oncemore \u30c6\u30b9\u30c8", language="ja")
+    for name, case in ifo_cases(p, "ntsc.mpg", "menu43.mpg"):
+        yield f"{name} (ffmpeg)", case
 
 
 @unittest.skipUnless(CARGO and FFMPEG, "needs cargo and ffmpeg")
@@ -666,7 +1162,7 @@ class TestFfmpeg(Parity):
             fx = Path(tmp)
             ffmpeg_fixtures(fx)
             n = self.run_cases(ffmpeg_cases(fx))
-        self.assertGreater(n, 150)
+        self.assertGreater(n, 225)
 
 
 if __name__ == "__main__":

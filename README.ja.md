@@ -61,15 +61,13 @@ pip install vtskit
 `python -m vtskit contract --json` で機械可読な契約（AI Video Production OS
 レジストリの形）を表示します。パッケージ唯一のコマンドです。
 
-## Rust 実装（一部）
+## Rust 実装
 
-`rust/` には vtskit の一部を Rust で書いた 2 つ目の実装があります（標準ライブラリだけで、ほかのクレートは使いません）。vtskit 自身の Python のソースから、同じクリーン実装の規則のもとで移植しました。oncemore の Rust 移行ロードマップのフェーズ 2 にあたり、まだ一部です。入っているものは全部そろっていてバイト単位で確かめてありますが、残りは Python だけにあります。
+`rust/` には vtskit を Rust で書いた 2 つ目の実装があります（標準ライブラリだけで、ほかのクレートは使いません）。vtskit 自身の Python のソースから、同じクリーン実装の規則のもとで移植しました。oncemore の Rust 移行ロードマップのフェーズ 2 にあたります。Python パッケージのモジュールはすべて移植してあり、どれも Python のコードとバイト単位で照合しています。
 
-移植したもの：プログラムストリームの読み取り（`vtskit.ps`：パック、ピクチャ、音声、サブピクチャ。タイトルはメモリに読み込まずマップします）、ナビゲーションパックを埋める処理（`vtskit.nav`：PCI と DSI、検索用のポインタ、音声とサブピクチャの同期、インターリーブユニットとアングルのポインタ、ボタンのハイライト情報）、サブピクチャユニット（`vtskit.spu`：符号化、復号、パックへの挿入、ユニットをパックに分けて隙間を詰める処理）、字幕（`vtskit.subtitles`：キューをサブピクチャストリームとしてタイトルに多重化します）、メニューとタイトルのボタン（`vtskit.menu`：ボタン、色、オーバーレイとレターボックス用のオーバーレイ、ハイライト情報）、タイトルセットの書き出し（`vtskit.titleset`：複数パートのタイトル、チャプター、シームレスと非シームレスのアングルブロック、バイト列で与える pre・post・セル命令、静止、パレット、ストリームの属性、タイトル上のボタン、VTS_nn_0.VOB を伴うメニュー、VTS_nn_0.IFO と BUP、タイトルの VOB。Python のコードが拒否する入力はすべて同じく拒否します）。
+移植したもの：プログラムストリームの読み取り（`vtskit.ps`：パック、ピクチャ、音声、サブピクチャ。タイトルはメモリに読み込まずマップします）、ナビゲーションパックを埋める処理（`vtskit.nav`：PCI と DSI、検索用のポインタ、音声とサブピクチャの同期、インターリーブユニットとアングルのポインタ、ボタンのハイライト情報）、サブピクチャユニット（`vtskit.spu`：符号化、復号、パックへの挿入、ユニットをパックに分けて隙間を詰める処理）、字幕（`vtskit.subtitles`：キューをサブピクチャストリームとしてタイトルに多重化します）、メニューとタイトルのボタン（`vtskit.menu`：ボタン、色、オーバーレイとレターボックス用のオーバーレイ、ハイライト情報）、タイトルセットの書き出し（`vtskit.titleset`：複数パートのタイトル、チャプター、シームレスと非シームレスのアングルブロック、バイト列で与える pre・post・セル命令、静止、パレット、ストリームの属性、タイトル上のボタン、VTS_nn_0.VOB を伴うメニュー、VTS_nn_0.IFO と BUP、タイトルの VOB）、仮想マシンの命令（`vtskit.vm`：すべての命令、条件、If・Any・Label・Goto、Set と Link をまとめた 1 命令）、dvdauthor の命令言語（`vtskit.lang`：各ドメインのジャンプとコール、システムレジスタ、ボタンとその振り分け、タイトルセット間の中継。Python の整数と、正規表現が読む Unicode の数字と文字も同じに扱います）、ビデオマネージャー（`vtskit.vmg`：VIDEO_TS.IFO、BUP、メニューの VOB、ファーストプレイ、タイトル表、タイトルセットの属性）、IFO からのチャプターの読み戻し（`vtskit.ifo`）、ビットレートの計画（`vtskit.plan`：浮動小数点の計算、時刻とチャプター一覧の解析、要約）。Python のコードが拒否する入力は、Rust でもすべて同じく拒否します。
 
-まだ移植していないもの：VMG（`vtskit.vmg`）、命令の符号化と変換（`vtskit.vm`、`vtskit.lang`）、`vtskit.ifo`、`vtskit.plan`。
-
-Rust のコマンド `vtskit` は、`python -m vtskit` と同じく `contract [--json]` と `--version` を受け付け、移植した層のために 5 つのコマンドを持ちます。同じコマンドを `tests/parity_cli.py` が vtskit 自身の関数を呼んで Python で提供します。`scan STREAM [--packs]`、`fill STREAM OUT [--lbn N] [--uops N] [--chapter 秒 ...]`、`titleset SPEC.json FOLDER`（タイトルとメニューを JSON で書きます。書き方はそのファイルにあります）、`subtitles SPEC.json OUT`、`spu SPEC.json OUT` です。`tests/test_rust_parity.py` は両方を同じ入力で 535 通りのコマンドラインで動かし（合成したストリームとそれを壊したもの、ffmpeg で作ったストリーム：NTSC と PAL、AC-3・MPEG・LPCM 音声、B ピクチャ、字幕、アングル、4:3 と 16:9 のメニュー）、書いたファイル、標準出力、エラーメッセージが同じバイト列になることを確かめます。
+Rust のコマンド `vtskit` は、`python -m vtskit` と同じく `contract [--json]` と `--version` を受け付け、移植した層のために 10 個のコマンドを持ちます。同じコマンドを `tests/parity_cli.py` が vtskit 自身の関数を呼んで Python で提供します。`scan STREAM [--packs]`、`fill STREAM OUT [--lbn N] [--uops N] [--chapter 秒 ...]`、`titleset SPEC.json FOLDER`（タイトルとメニューを JSON で書きます。書き方はそのファイルにあります）、`subtitles SPEC.json OUT`、`spu SPEC.json OUT`、`vm SPEC.json`、`compile SPEC.json`、`vmg SPEC.json FOLDER`、`ifo FOLDER`、`plan SPEC.json` です。`tests/test_rust_parity.py` は両方を同じ入力で 817 通りのコマンドラインで動かし（合成したストリームとそれを壊したもの、ffmpeg で作ったストリーム：NTSC と PAL、AC-3・MPEG・LPCM 音声、B ピクチャ、字幕、アングル、4:3 と 16:9 のメニュー。すべての命令のプログラム、各ドメインの命令文、ディスク全体、壊した IFO、ビットレートの計画）、書いたファイル、標準出力、エラーメッセージが同じバイト列になることを確かめます。
 
 ```sh
 cargo build --release --manifest-path rust/Cargo.toml   # rust/target/release/vtskit
@@ -77,16 +75,20 @@ cargo test --manifest-path rust/Cargo.toml
 python rust/tools/bench.py --minutes 4                  # 1 本のタイトルで Python と Rust を計測
 ```
 
-`rust/tools/bench.py` で CPU 時間（ユーザー時間とシステム時間の和、7 回の中央値。Linux x86_64、4 CPU、Intel Xeon @ 2.10GHz、Python 3.13）を計測しました。対象は 4 分の NTSC タイトル（188 MiB）で、字幕ストリーム 2 本（キュー 118 個）、最初の 1 分にボタン、6 個のボタンを持つルートメニューを付けています。
+`rust/tools/bench.py` で CPU 時間（ユーザー時間とシステム時間の和、7 回の中央値。Linux x86_64、4 CPU、Intel Xeon @ 2.10GHz、Python 3.13）を計測しました。対象は 4 分の NTSC タイトル（188 MiB）で、字幕ストリーム 2 本（キュー 118 個）、最初の 1 分にボタン、6 個のボタンを持つルートメニューを付けています。どの段階も両者の出力は同じバイト列です。
 
 | 段階 | Python | Rust |
 |---|---|---|
-| `scan`：ストリームの読み取り | 0.68 秒 | 0.22 秒 |
-| `fill`：メモリ上でナビゲーションパックを埋めて書き出す | 1.05 秒 | 0.40 秒 |
-| `subtitles`：キューの多重化 | 1.62 秒 | 0.32 秒 |
-| `titleset`：字幕入りのタイトル、30 秒ごとのチャプター、メニュー | 0.81 秒 | 0.18 秒 |
+| `scan`：ストリームの読み取り | 0.79 秒 | 0.24 秒 |
+| `fill`：メモリ上でナビゲーションパックを埋めて書き出す | 1.22 秒 | 0.48 秒 |
+| `subtitles`：キューの多重化 | 1.62 秒 | 0.33 秒 |
+| `titleset`：字幕入りのタイトル、30 秒ごとのチャプター、メニュー | 0.77 秒 | 0.18 秒 |
+| `disc`（`vmg`）：そのタイトルセットとタイトルメニュー、VIDEO_TS 全体 | 0.81 秒 | 0.17 秒 |
+| `ifo`：その IFO からチャプターを読み戻す | 0.08 秒 | 0.002 秒 |
+| `compile`：dvdauthor の命令言語のメニュー、命令文、中継 580 件 | 0.26 秒 | 0.03 秒 |
+| `plan`：98 チャプターの番組のビットレート計画 180 件 | 0.15 秒 | 0.03 秒 |
 
-0.7.1 から Python のコードはスタートコードを C（正規表現）で探すので、差は 3〜5 倍にとどまります。どちらもファイルの読み書きが大きな割合を占めます。
+0.7.1 から Python のコードはスタートコードを C（正規表現）で探すので、ストリームを扱う段階の差は 3〜5 倍にとどまります。どちらもファイルの読み書きが大きな割合を占めます。最後の 3 段階はどちらも短時間で、Python の数字のうち約 0.06 秒はインタープリターの起動と vtskit の読み込みです。
 
 PyPI に出しているのも、oncemore が使っているのも、引き続き Python のパッケージです。Rust のクレートは公開していません。
 
