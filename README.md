@@ -277,27 +277,32 @@ the rest is still Python only.
 Ported: reading a program stream (`vtskit.ps`: packs, pictures, sound,
 subpictures; a title is mapped, not read into memory), filling the
 navigation packs (`vtskit.nav`: PCI and DSI, the search pointers, sound and
-subpicture sync, interleaved units and angle pointers) and writing a
-titleset without menus (`vtskit.titleset`: titles of several parts,
+subpicture sync, interleaved units and angle pointers, and the highlight
+information of buttons), subpicture units (`vtskit.spu`: encoding,
+decoding, inserting into a pack, and the packs of a unit with their gaps
+stuffed), subtitles (`vtskit.subtitles`: cues muxed into a title as
+subpicture streams), menus and a title's buttons (`vtskit.menu`: buttons,
+colours, overlays and the letterbox overlay, the highlight information)
+and writing a titleset (`vtskit.titleset`: titles of several parts,
 chapters, seamless and non-seamless angle blocks, pre, post and cell
-commands as bytes, stills, palettes, the streams' attributes, VTS_nn_0.IFO
-and .BUP and the title VOBs, with every refusal of the Python code).
+commands as bytes, stills, palettes, the streams' attributes, buttons over
+a title, the menus with VTS_nn_0.VOB, VTS_nn_0.IFO and .BUP and the title
+VOBs, with every refusal of the Python code).
 
-Not ported yet: menus (`vtskit.menu`, `vtskit.spu`), a title's buttons,
-subtitles (`vtskit.subtitles`), the VMG (`vtskit.vmg`), the command
-encoder and compiler (`vtskit.vm`, `vtskit.lang`), `vtskit.ifo` and
-`vtskit.plan`.
+Not ported yet: the VMG (`vtskit.vmg`), the command encoder and compiler
+(`vtskit.vm`, `vtskit.lang`), `vtskit.ifo` and `vtskit.plan`.
 
 The Rust command `vtskit` takes `contract [--json]` and `--version` as
-`python -m vtskit` does, and three commands for the ported layers, which
+`python -m vtskit` does, and five commands for the ported layers, which
 `tests/parity_cli.py` gives in Python by calling vtskit's own functions:
 `scan STREAM [--packs]`, `fill STREAM OUT [--lbn N] [--uops N] [--chapter
-SECONDS ...]` and `titleset SPEC.json FOLDER` (the titles as JSON, described
-in that file). `tests/test_rust_parity.py` runs both on the same inputs,
-213 command lines (a synthetic stream and broken copies of it, and streams
-made with ffmpeg: NTSC and PAL, AC-3, MPEG and LPCM sound, B-pictures,
-subtitles, angles), and checks that they give the same bytes: the written
-files, standard output and the error messages.
+SECONDS ...]`, `titleset SPEC.json FOLDER` (the titles and menus as JSON,
+described in that file), `subtitles SPEC.json OUT` and `spu SPEC.json OUT`.
+`tests/test_rust_parity.py` runs both on the same inputs, 535 command
+lines (a synthetic stream and broken copies of it, and streams made with
+ffmpeg: NTSC and PAL, AC-3, MPEG and LPCM sound, B-pictures, subtitles,
+angles, 4:3 and 16:9 menus), and checks that they give the same bytes:
+the written files, standard output and the error messages.
 
 ```sh
 cargo build --release --manifest-path rust/Cargo.toml   # rust/target/release/vtskit
@@ -305,15 +310,21 @@ cargo test --manifest-path rust/Cargo.toml
 python rust/tools/bench.py --minutes 4                  # Python and Rust timed on one title
 ```
 
-Measured with `rust/tools/bench.py` (median of the runs; Linux x86_64, 4
-CPUs, Intel Xeon @ 2.10GHz, Python 3.13): a 4-minute NTSC title (188 MiB,
-7 runs) is scanned in 0.73 s by Python and 0.20 s by Rust, filled in memory
-and written in 1.08 s and 0.47 s, written as a titleset with a chapter every
-30 seconds in 0.82 s and 0.23 s; a 15-minute title (705 MiB, 3 runs) in
-2.29 s and 0.90 s, 4.07 s and 1.84 s, 2.91 s and 0.85 s. Since 0.7.1 the
-Python code finds start codes in C (its regular expressions), so the
-difference is about three times, not more; reading and writing the files
-is a large part of both.
+Measured with `rust/tools/bench.py` in CPU seconds (user and system time,
+median of 7 runs; Linux x86_64, 4 CPUs, Intel Xeon @ 2.10GHz, Python
+3.13), on a 4-minute NTSC title (188 MiB) with two subtitle streams (118
+cues), buttons over its first minute and a root menu of six buttons:
+
+| stage | Python | Rust |
+|---|---|---|
+| `scan`: reading the stream | 0.68 s | 0.22 s |
+| `fill`: navigation packs filled in memory and written | 1.05 s | 0.40 s |
+| `subtitles`: the cues muxed in | 1.62 s | 0.32 s |
+| `titleset`: the subtitled title, a chapter every 30 s, the menu | 0.81 s | 0.18 s |
+
+Since 0.7.1 the Python code finds start codes in C (its regular
+expressions), so the difference is three to five times, not more; reading
+and writing the files is a large part of both.
 
 The Python package is still the one released to PyPI and the one oncemore
 uses; the Rust crate is not published.
