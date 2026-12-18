@@ -61,6 +61,26 @@ pip install vtskit
 `python -m vtskit contract --json` で機械可読な契約（AI Video Production OS
 レジストリの形）を表示します。パッケージ唯一のコマンドです。
 
+## Rust 実装（一部）
+
+`rust/` には vtskit の一部を Rust で書いた 2 つ目の実装があります（標準ライブラリだけで、ほかのクレートは使いません）。vtskit 自身の Python のソースから、同じクリーン実装の規則のもとで移植しました。oncemore の Rust 移行ロードマップのフェーズ 2 にあたり、まだ一部です。入っているものは全部そろっていてバイト単位で確かめてありますが、残りは Python だけにあります。
+
+移植したもの：プログラムストリームの読み取り（`vtskit.ps`：パック、ピクチャ、音声、サブピクチャ。タイトルはメモリに読み込まずマップします）、ナビゲーションパックを埋める処理（`vtskit.nav`：PCI と DSI、検索用のポインタ、音声とサブピクチャの同期、インターリーブユニットとアングルのポインタ）、メニューの無いタイトルセットの書き出し（`vtskit.titleset`：複数パートのタイトル、チャプター、シームレスと非シームレスのアングルブロック、バイト列で与える pre・post・セル命令、静止、パレット、ストリームの属性、VTS_nn_0.IFO と BUP、タイトルの VOB。Python のコードが拒否する入力はすべて同じく拒否します）。
+
+まだ移植していないもの：メニュー（`vtskit.menu`、`vtskit.spu`）、タイトルのボタン、字幕（`vtskit.subtitles`）、VMG（`vtskit.vmg`）、命令の符号化と変換（`vtskit.vm`、`vtskit.lang`）、`vtskit.ifo`、`vtskit.plan`。
+
+Rust のコマンド `vtskit` は、`python -m vtskit` と同じく `contract [--json]` と `--version` を受け付け、移植した層のために 3 つのコマンドを持ちます。同じコマンドを `tests/parity_cli.py` が vtskit 自身の関数を呼んで Python で提供します。`scan STREAM [--packs]`、`fill STREAM OUT [--lbn N] [--uops N] [--chapter 秒 ...]`、`titleset SPEC.json FOLDER`（タイトルを JSON で書きます。書き方はそのファイルにあります）です。`tests/test_rust_parity.py` は両方を同じ入力で 213 通りのコマンドラインで動かし（合成したストリームとそれを壊したもの、ffmpeg で作ったストリーム：NTSC と PAL、AC-3・MPEG・LPCM 音声、B ピクチャ、字幕、アングル）、書いたファイル、標準出力、エラーメッセージが同じバイト列になることを確かめます。
+
+```sh
+cargo build --release --manifest-path rust/Cargo.toml   # rust/target/release/vtskit
+cargo test --manifest-path rust/Cargo.toml
+python rust/tools/bench.py --minutes 4                  # 1 本のタイトルで Python と Rust を計測
+```
+
+`rust/tools/bench.py` で計測しました（各回の中央値。Linux x86_64、4 CPU、Intel Xeon @ 2.10GHz、Python 3.13）。4 分の NTSC タイトル（188 MiB、7 回）では、読み取りが Python 0.73 秒・Rust 0.20 秒、メモリ上でナビゲーションパックを埋めて書き出すのが 1.08 秒・0.47 秒、30 秒ごとにチャプターを置いたタイトルセットの書き出しが 0.82 秒・0.23 秒でした。15 分のタイトル（705 MiB、3 回）では、2.29 秒・0.90 秒、4.07 秒・1.84 秒、2.91 秒・0.85 秒です。0.7.1 から Python のコードはスタートコードを C（正規表現）で探すので、差はおよそ 3 倍にとどまります。どちらもファイルの読み書きが大きな割合を占めます。
+
+PyPI に出しているのも、oncemore が使っているのも、引き続き Python のパッケージです。Rust のクレートは公開していません。
+
 ## 支援する
 
 vtskit は無料で、これからも無料です。役に立ったら [GitHub Sponsors](https://github.com/sponsors/kajisho5)（このリポジトリ上部の **Sponsor** ボタン）から開発を支援できます。不具合の報告も同じくらい助かります：[Issues](https://github.com/kajisho5/vtskit/issues)。

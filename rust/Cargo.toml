@@ -1,0 +1,24 @@
+[package]
+name = "vtskit"
+version = "0.7.1"
+edition = "2021"
+rust-version = "1.82"
+description = "DVD-Video titlesets: program-stream reading, navigation packs and the titleset's IFO (a Rust port of the Python package, byte for byte)"
+license = "LGPL-3.0-or-later"
+repository = "https://github.com/kajisho5/vtskit"
+readme = "../README.md"
+# not on crates.io: the Python package is the released one
+publish = false
+
+[lib]
+name = "vtskit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vtskit"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+codegen-units = 1
