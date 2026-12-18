@@ -47,22 +47,7 @@ pub fn num(x: f64) -> String {
     }
 }
 
-fn printable(c: char) -> bool {
-    let u = c as u32;
-    !(u < 0x20
-        || (0x7F..=0xA0).contains(&u)
-        || u == 0xAD
-        || u == 0x1680
-        || (0x2000..=0x200F).contains(&u)
-        || (0x2028..=0x202F).contains(&u)
-        || (0x205F..=0x2064).contains(&u)
-        || u == 0x3000
-        || u == 0xFEFF
-        || (0xD800..=0xF8FF).contains(&u))
-}
-
-/// repr() of a str (the printable test covers the characters that matter
-/// here: ASCII, Latin-1 and the common separators and format characters).
+/// repr() of a str.
 pub fn repr_str(s: &str) -> String {
     let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
     let mut out = String::new();
@@ -77,7 +62,7 @@ pub fn repr_str(s: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
-            c if printable(c) => out.push(c),
+            c if crate::unicode::printable(c) => out.push(c),
             c if (c as u32) < 0x100 => out.push_str(&format!("\\x{:02x}", c as u32)),
             c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push_str(&format!("\\U{:08x}", c as u32)),
@@ -298,4 +283,94 @@ impl Val {
             Val::List(v) => !v.is_empty(),
         }
     }
+}
+
+/// float(s) of a str: Python's syntax (surrounding whitespace, Unicode
+/// decimal digits, "_" between digits, inf / infinity / nan in any case),
+/// correctly rounded; ValueError as Python words it otherwise.
+pub fn float_str(s: &str) -> Result<f64> {
+    let bad = || crate::errors::uncaught("ValueError", format!("could not convert string to float: {}", repr_str(s)));
+    let mut t = String::new();
+    for c in crate::unicode::strip(s).chars() {
+        if let Some(d) = crate::unicode::decimal(c) {
+            t.push(char::from_digit(d, 10).unwrap());
+        } else if crate::unicode::space(c) {
+            t.push(' ');
+        } else if c.is_ascii() {
+            t.push(c);
+        } else {
+            return bad();
+        }
+    }
+    let b = t.as_bytes();
+    for (k, c) in b.iter().enumerate() {
+        if *c == b'_' && !(k > 0 && b[k - 1].is_ascii_digit() && b.get(k + 1).is_some_and(|n| n.is_ascii_digit())) {
+            return bad();
+        }
+    }
+    let t: String = t.chars().filter(|c| *c != '_').collect();
+    let (sign, body) = match t.strip_prefix('-') {
+        Some(r) => (-1.0, r),
+        None => (1.0, t.strip_prefix('+').unwrap_or(&t)),
+    };
+    let lower = body.to_ascii_lowercase();
+    if lower == "inf" || lower == "infinity" {
+        return Ok(sign * f64::INFINITY);
+    }
+    if lower == "nan" {
+        return Ok(f64::NAN.copysign(sign));
+    }
+    // digits [. digits] [e [sign] digits], at least one digit before the exponent
+    let bytes = body.as_bytes();
+    let mut k = 0;
+    let digits = |k: &mut usize| {
+        let s = *k;
+        while *k < bytes.len() && bytes[*k].is_ascii_digit() {
+            *k += 1;
+        }
+        *k - s
+    };
+    let mut n = digits(&mut k);
+    if k < bytes.len() && bytes[k] == b'.' {
+        k += 1;
+        n += digits(&mut k);
+    }
+    if n == 0 {
+        return bad();
+    }
+    if k < bytes.len() && (bytes[k] == b'e' || bytes[k] == b'E') {
+        k += 1;
+        if k < bytes.len() && (bytes[k] == b'+' || bytes[k] == b'-') {
+            k += 1;
+        }
+        if digits(&mut k) == 0 {
+            return bad();
+        }
+    }
+    if k != bytes.len() {
+        return bad();
+    }
+    Ok(sign * body.parse::<f64>().unwrap())
+}
+
+/// str.splitlines()
+pub fn splitlines(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut chars = s.char_indices().peekable();
+    while let Some((k, c)) = chars.next() {
+        if matches!(c, '\n' | '\r' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' | '\u{85}' | '\u{2028}' | '\u{2029}') {
+            out.push(&s[start..k]);
+            let mut end = k + c.len_utf8();
+            if c == '\r' && chars.peek().is_some_and(|(_, n)| *n == '\n') {
+                chars.next();
+                end += 1;
+            }
+            start = end;
+        }
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
 }

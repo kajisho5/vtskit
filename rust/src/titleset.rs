@@ -629,7 +629,7 @@ fn table(offsets_from: usize, parts: &[Vec<u8>]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn pad(mut b: Vec<u8>) -> Vec<u8> {
+pub(crate) fn pad(mut b: Vec<u8>) -> Vec<u8> {
     let n = b.len().div_ceil(SECTOR) * SECTOR;
     b.resize(n, 0);
     b

@@ -44,11 +44,20 @@ struct Parser<'a> {
     i: usize,
 }
 
-fn bad<T>(what: &str, at: usize) -> Result<T> {
-    uncaught("json.decoder.JSONDecodeError", format!("{what}: char {at}"))
-}
-
 impl Parser<'_> {
+    /// json.JSONDecodeError's message: where, in characters, with its line and column.
+    fn bad<T>(&self, what: &str, at: usize) -> Result<T> {
+        let before = &self.s[..at.min(self.s.len())];
+        let chars = |b: &[u8]| b.iter().filter(|&&c| c & 0xC0 != 0x80).count();
+        let pos = chars(before);
+        let line = before.iter().filter(|&&c| c == b'\n').count() + 1;
+        let col = match before.iter().rposition(|&c| c == b'\n') {
+            Some(k) => chars(&before[k + 1..]) + 1,
+            None => pos + 1,
+        };
+        uncaught("json.decoder.JSONDecodeError", format!("{what}: line {line} column {col} (char {pos})"))
+    }
+
     fn ws(&mut self) {
         while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\t' | b'\n' | b'\r') {
             self.i += 1;
@@ -57,7 +66,7 @@ impl Parser<'_> {
 
     fn value(&mut self) -> Result<Json> {
         self.ws();
-        let Some(&c) = self.s.get(self.i) else { return bad("Expecting value", self.i) };
+        let Some(&c) = self.s.get(self.i) else { return self.bad("Expecting value", self.i) };
         match c {
             b'{' => {
                 self.i += 1;
@@ -70,12 +79,12 @@ impl Parser<'_> {
                 loop {
                     self.ws();
                     if self.s.get(self.i) != Some(&b'"') {
-                        return bad("Expecting property name enclosed in double quotes", self.i);
+                        return self.bad("Expecting property name enclosed in double quotes", self.i);
                     }
                     let k = self.string()?;
                     self.ws();
                     if self.s.get(self.i) != Some(&b':') {
-                        return bad("Expecting ':' delimiter", self.i);
+                        return self.bad("Expecting ':' delimiter", self.i);
                     }
                     self.i += 1;
                     let v = self.value()?;
@@ -90,7 +99,7 @@ impl Parser<'_> {
                             self.i += 1;
                             return Ok(Json::Obj(items));
                         }
-                        _ => return bad("Expecting ',' delimiter", self.i),
+                        _ => return self.bad("Expecting ',' delimiter", self.i),
                     }
                 }
             }
@@ -111,7 +120,7 @@ impl Parser<'_> {
                             self.i += 1;
                             return Ok(Json::Arr(items));
                         }
-                        _ => return bad("Expecting ',' delimiter", self.i),
+                        _ => return self.bad("Expecting ',' delimiter", self.i),
                     }
                 }
             }
@@ -156,16 +165,16 @@ impl Parser<'_> {
                 if float {
                     match text.parse::<f64>() {
                         Ok(x) => Ok(Json::Float(x)),
-                        Err(_) => bad("Expecting value", start),
+                        Err(_) => self.bad("Expecting value", start),
                     }
                 } else {
                     match text.parse::<i64>() {
                         Ok(x) => Ok(Json::Int(x)),
-                        Err(_) => bad("Expecting value", start),
+                        Err(_) => self.bad("Expecting value", start),
                     }
                 }
             }
-            _ => bad("Expecting value", self.i),
+            _ => self.bad("Expecting value", self.i),
         }
     }
 
@@ -175,7 +184,7 @@ impl Parser<'_> {
         let mut out: Vec<u16> = Vec::new();
         let mut text = String::new();
         loop {
-            let Some(&c) = self.s.get(self.i) else { return bad("Unterminated string starting at", start) };
+            let Some(&c) = self.s.get(self.i) else { return self.bad("Unterminated string starting at", start) };
             match c {
                 b'"' => {
                     self.i += 1;
@@ -199,13 +208,13 @@ impl Parser<'_> {
                         Some(b'u') => {
                             let hex = self.s.get(self.i..self.i + 4).and_then(|h| std::str::from_utf8(h).ok());
                             let Some(v) = hex.and_then(|h| u16::from_str_radix(h, 16).ok()) else {
-                                return bad("Invalid \\uXXXX escape", self.i - 1);
+                                return self.bad("Invalid \\uXXXX escape", self.i - 1);
                             };
                             self.i += 4;
                             out.push(v);
                             continue;
                         }
-                        _ => return bad("Invalid \\escape", self.i - 2),
+                        _ => return self.bad("Invalid \\escape", self.i - 2),
                     };
                     if !out.is_empty() {
                         text.push_str(&String::from_utf16_lossy(&out));
@@ -218,10 +227,15 @@ impl Parser<'_> {
                         text.push_str(&String::from_utf16_lossy(&out));
                         out.clear();
                     }
-                    let rest = std::str::from_utf8(&self.s[self.i..]).unwrap_or("");
-                    let ch = rest.chars().next().unwrap_or('\u{fffd}');
-                    text.push(ch);
-                    self.i += ch.len_utf8().max(1);
+                    if c < 0x20 {
+                        return self.bad("Invalid control character at", self.i);
+                    }
+                    // a run of plain characters up to the next quote, escape or
+                    // control character (none of them inside a UTF-8 sequence)
+                    let run = self.s[self.i..].iter().position(|&b| b == b'"' || b == b'\\' || b < 0x20)
+                        .map_or(self.s.len(), |k| self.i + k);
+                    text.push_str(&String::from_utf8_lossy(&self.s[self.i..run]));
+                    self.i = run;
                 }
             }
         }
@@ -233,7 +247,7 @@ pub fn parse(text: &str) -> Result<Json> {
     let v = p.value()?;
     p.ws();
     if p.i != p.s.len() {
-        return bad("Extra data", p.i);
+        return p.bad("Extra data", p.i);
     }
     Ok(v)
 }

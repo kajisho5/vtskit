@@ -15,7 +15,18 @@ contract`. This driver adds, for the layers ported to Rust so far:
 * `subtitles SPEC.json OUT`: `subtitles.mux` of the cues a JSON file
   describes (a cue may be a title's buttons, `TitleButtons.cue`) into OUT;
 * `spu SPEC.json OUT`: `spu.encode` of a picture into OUT (or given bytes),
-  `spu.packs` of the unit into OUT.packs, `spu.decode` of it.
+  `spu.packs` of the unit into OUT.packs, `spu.decode` of it;
+* `vm SPEC.json`: `vm.assemble` of each program of instructions, a line a
+  program (the commands in hex, or the error);
+* `compile SPEC.json`: a `lang.Disc` and the jobs run on it in order
+  (`compile`, `menu`, `vmgm_pads`, `vts_pad`), a line a job, then the
+  pads' targets;
+* `vmg SPEC.json FOLDER`: the titlesets written, then `vmg.write`, then
+  the chapters `ifo` reads back from FOLDER;
+* `ifo FOLDER`: what `ifo.chapter_cells`, `ifo.vts_bases` and
+  `ifo.chapters` read from the IFO files of FOLDER;
+* `plan SPEC.json`: `plan.plan`, `plan.parse_time` or
+  `plan.parse_chapters` for each job, its summary and figures.
 
 Any other command line goes to `python -m vtskit` (`contract`,
 `--version`). A VtsError or an OSError is printed as `vtskit: error: ...`
@@ -49,16 +60,36 @@ The JSON of `subtitles`: {"stream": path, "lead": 0.15, "memory": false,
 {"buttons": BUTTONS, "width": w, "height": h, "length": s or null}. Of
 `spu`: {"picture": OVERLAY, "forced": true, "colours": [4], "contrasts":
 [4], "at": [x, y] or null, "stop": ticks or null} or {"raw": size}, and
-"packs": {"pts": t, "sub": 32, "scr": c, "like": hex}, "decode": true."""
+"packs": {"pts": t, "sub": 32, "scr": c, "like": hex}, "decode": true.
+
+The JSON of `vm`: {"programs": [[ITEM]]}, an ITEM {"i": name of a vm
+function, "a": [OPERAND], "k": {name: OPERAND}, "when": COND} or {"if":
+COND or [COND], "then": [ITEM], "else": [ITEM]} or {"any": [COND], ...} or
+{"label": name} or {"goto": name, "when": COND}; an OPERAND a number, a
+word, {"g": OPERAND} (GPRM) or {"s": OPERAND} (SPRM); a COND {"a": OPERAND,
+"op": n, "b": OPERAND}; a float or a bool as an operand or a comparison,
+and a label that is not a string, an integer or null, are refused here
+(the Rust functions take integers), and the arguments are bound as
+`inspect.Signature.bind` binds them. Of `compile`: {"disc": {"titles": [[vts, ttn,
+number]], "vmgm": {"count": n, "entries": {kind: pgcn}}, "titlesets":
+{"1": {...}}}, "jobs": [{"text": t, "domain": d, "vts": n} or {"buttons":
+[t], "post": t, "domain": d, "vts": n} or {"vmgm_pads": true} or
+{"vts_pad": n}]}. Of `vmg`: {"titlesets": [the JSON of `titleset`],
+"menus": [MENU], "first_play": [hex] or null, "language": "en",
+"provider": "vtskit", "pal": null, "pan_scan": true, "letterbox": true}.
+Of `plan`: {"jobs": [{"chapters": text or list, "duration": d, "disc":
+"auto", "audio": ..., ...} or {"parse_time": text} or {"parse_chapters":
+text}]}."""
 
 import argparse
+import inspect
 import json
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from vtskit import VtsError, menu, nav, ps, spu, subtitles, titleset  # noqa: E402
+from vtskit import VtsError, ifo, lang, menu, nav, plan, ps, spu, subtitles, titleset, vm, vmg  # noqa: E402
 from vtskit.titleset import Angles, Audio, Subpicture, Title  # noqa: E402
 
 
@@ -166,13 +197,17 @@ def _menu(d):
         d.get("letterbox_buttons", True))
 
 
+def _titleset(spec, folder):
+    return titleset.write(folder, spec.get("vts", 1), [_title(t) for t in spec.get("titles", ())],
+                          [_menu(m) for m in spec.get("menus", ())], spec.get("language", "en"),
+                          pan_scan=spec.get("pan_scan", True), letterbox=spec.get("letterbox", True),
+                          captions=tuple(spec.get("captions", (False, False))))
+
+
 def write_titleset(args):
     with open(args.spec, encoding="utf-8") as f:
         spec = json.load(f)
-    ts = titleset.write(args.folder, spec.get("vts", 1), [_title(t) for t in spec.get("titles", ())],
-                        [_menu(m) for m in spec.get("menus", ())], spec.get("language", "en"),
-                        pan_scan=spec.get("pan_scan", True), letterbox=spec.get("letterbox", True),
-                        captions=tuple(spec.get("captions", (False, False))))
+    ts = _titleset(spec, args.folder)
     out = [f"titleset {ts.vts} ifo {ts.ifo_sectors} vob {ts.vob_sectors} sectors {ts.sectors}",
            f"menus {ts.menus} menu_sectors {ts.menu_sectors}", "files " + " ".join(ts.files)]
     for w in ts.titles:
@@ -237,7 +272,178 @@ def write_spu(args):
     print("\n".join(out))
 
 
-COMMANDS = {"scan": scan, "fill": fill, "titleset": write_titleset, "subtitles": write_subtitles, "spu": write_spu}
+def _load(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _failed(e):
+    if isinstance(e, VtsError):
+        return f"error: {e}"
+    return f"uncaught: {type(e).__name__}: {e}"
+
+
+def _hexes(commands):
+    return " ".join(c.hex() for c in commands)
+
+
+def _integer(v):
+    """The Rust driver's functions take integers: a float or a bool is
+    refused here, before vtskit sees it."""
+    if isinstance(v, (bool, float)):
+        raise VtsError(f"{v!r} is not an integer")
+    return v
+
+
+def _operand(v):
+    if isinstance(v, dict):
+        return vm.GPRM(_operand(v["g"])) if "g" in v else vm.SPRM(_operand(v["s"]))
+    return _integer(v)
+
+
+def _condition(c):
+    return vm.compare(_operand(c["a"]), _integer(c["op"]), _operand(c["b"]))
+
+
+def _label(v):
+    if v is not None and not isinstance(v, (str, int)) or isinstance(v, bool):
+        raise VtsError(f"{v!r} is not a label (a string, an integer or null)")
+    return v
+
+
+VM_FUNCTIONS = ("nop", "goto", "break_", "link", "link_pgcn", "link_pttn", "link_pgn", "link_cn", "exit", "jump_tt",
+                "jump_vts_tt", "jump_vts_ptt", "jump_ss_fp", "jump_ss_vmgm_menu", "jump_ss_vmgm_pgc", "jump_ss_vtsm",
+                "call_ss_fp", "call_ss_vmgm_menu", "call_ss_vtsm_menu", "call_ss_vmgm_pgc", "set_stn", "set_hl_btnn",
+                "set_nvtmr", "set_gprmmd", "set_gprm")
+
+
+def _items(items):
+    out = []
+    for d in items:
+        if "i" in d:
+            if d["i"] not in VM_FUNCTIONS:
+                raise VtsError(f"no instruction {d['i']}")
+            args = [None if a is None else _operand(a) for a in d.get("a", ())]
+            kw = {k: None if v is None else _operand(v) for k, v in d.get("k", {}).items()}
+            f = getattr(vm, d["i"])
+            try:
+                inspect.signature(f).bind(*args, **kw)
+            except TypeError as e:
+                raise TypeError(f"{d['i']}() {e}") from None
+            ins = f(*args, **kw)
+            out.append(ins.when(_condition(d["when"])) if "when" in d else ins)
+        elif "if" in d:
+            c = d["if"]
+            cond = [_condition(x) for x in c] if isinstance(c, list) else _condition(c)
+            out.append(vm.If(cond, _items(d["then"]), _items(d.get("else", []))))
+        elif "any" in d:
+            conds = [_condition(x) for x in d["any"]]
+            out.append(vm.Any(conds, _items(d["then"]), _items(d.get("else", []))))
+        elif "label" in d:
+            out.append(vm.Label(_label(d["label"])))
+        else:
+            out.append(vm.Goto(_label(d["goto"]), _condition(d["when"]) if "when" in d else None))
+    return out
+
+
+def assemble(args):
+    lines = []
+    for program in _load(args.spec)["programs"]:
+        try:
+            lines.append(_hexes(vm.assemble(_items(program))))
+        except Exception as e:
+            lines.append(_failed(e))
+    print("\n".join(lines))
+
+
+def compile_text(args):
+    spec = _load(args.spec)
+    d = spec.get("disc", {})
+    disc = lang.Disc({(v, t): n for v, t, n in d.get("titles", ())},
+                     lang.Menus(**d["vmgm"]) if d.get("vmgm") is not None else None,
+                     {int(k): lang.Menus(**m) for k, m in d.get("titlesets", {}).items()})
+    lines = []
+    for j in spec["jobs"]:
+        try:
+            if "text" in j:
+                out = "compile " + _hexes(disc.compile(j["text"], j["domain"], j.get("vts", 0)))
+            elif "buttons" in j:
+                b, p = disc.menu(j["buttons"], j.get("post", ""), j.get("domain", "vtsm"), j.get("vts", 0))
+                out = f"menu {_hexes(b)} | {_hexes(p)}"
+            elif "vmgm_pads" in j:
+                out = "pads " + " / ".join(_hexes(p) for p in disc.vmgm_pads())
+            else:
+                pad = disc.vts_pad(j["vts_pad"])
+                out = "vts_pad " + ("None" if pad is None else _hexes(pad))
+        except Exception as e:
+            out = _failed(e)
+        lines.append(out)
+    lines.append("vmgm_targets " + " ".join(f"{v},{t},{p}" for v, t, p in disc.vmgm_targets))
+    lines.append("vts_targets " + " ".join(f"{v}:" + ",".join(f"{t}/{p}" for t, p in sorted(s))
+                                           for v, s in sorted(disc.vts_targets.items())))
+    print("\n".join(lines))
+
+
+def _chapters(files):
+    return "chapters " + " ".join(",".join(map(str, c)) for c in ifo.chapters(files))
+
+
+def write_vmg(args):
+    spec = _load(args.spec)
+    sets = [_titleset(t, args.folder) for t in spec.get("titlesets", ())]
+    first = spec.get("first_play")
+    start = vmg.write(args.folder, sets, [_menu(m) for m in spec.get("menus", ())],
+                      None if first is None else [bytes.fromhex(c) for c in first], spec.get("language", "en"),
+                      spec.get("provider", "vtskit"), spec.get("pal"), spec.get("pan_scan", True),
+                      spec.get("letterbox", True))
+    out = [f"disc {start}"] + [f"titleset {t.vts} sectors {t.sectors}" for t in sets]
+    out.append(_chapters(ifo.read_folder(args.folder)))
+    print("\n".join(out))
+
+
+def read_ifo(args):
+    files = ifo.read_folder(args.folder)
+    out = ["files " + " ".join(sorted(files))]
+    for name in sorted(files):
+        if name != "VIDEO_TS.IFO":
+            try:
+                out.append(f"{name} " + " ".join(f"{t},{c},{s}" for t, c, s in ifo.chapter_cells(files[name])))
+            except VtsError as e:
+                out.append(f"{name} error: {e}")
+    bases = ifo.vts_bases(files)
+    out.append("bases " + " ".join(f"{v}:{b}" for v, b in bases.items()))
+    out.append(_chapters(files))
+    print("\n".join(out))
+
+
+PLAN_OPTIONS = ("disc", "audio", "audio_tracks", "subtitles", "floor", "reserve", "margin")
+
+
+def make_plan(args):
+    lines = []
+    for j in _load(args.spec)["jobs"]:
+        try:
+            if "parse_time" in j:
+                out = f"time {plan.parse_time(j['parse_time'])!r}"
+            elif "parse_chapters" in j:
+                out = "\n".join(["sessions"] + [f"  {s.start!r} {s.label!r}"
+                                                for s in plan.parse_chapters(j["parse_chapters"])])
+            else:
+                p = plan.plan(j.get("chapters", []), j["duration"], **{k: j[k] for k in PLAN_OPTIONS if k in j})
+                out = "\n".join([
+                    p.summary(),
+                    f"disc {p.disc.name} video {p.video_bitrate} audio {p.audio_bitrate} "
+                    f"subtitles {p.subtitle_bitrate} floor {p.floor} meets {p.meets_floor}",
+                    f"shortfall {p.shortfall_bytes} {p.shortfall_seconds!r} max {p.max_duration!r}",
+                    f"chapters {p.chapters!r} mux {p.mux_bitrate!r} size {p.size}"])
+        except Exception as e:
+            out = _failed(e)
+        lines.append(out)
+    print("\n".join(lines))
+
+
+COMMANDS = {"scan": scan, "fill": fill, "titleset": write_titleset, "subtitles": write_subtitles, "spu": write_spu,
+            "vm": assemble, "compile": compile_text, "vmg": write_vmg, "ifo": read_ifo, "plan": make_plan}
 
 
 def main(argv=None):
@@ -263,6 +469,12 @@ def main(argv=None):
         s = sub.add_parser(name)
         s.add_argument("spec")
         s.add_argument("out")
+    for name in ("vm", "compile", "plan"):
+        sub.add_parser(name).add_argument("spec")
+    s = sub.add_parser("vmg")
+    s.add_argument("spec")
+    s.add_argument("folder")
+    sub.add_parser("ifo").add_argument("folder")
     args = p.parse_args(argv)
     try:
         COMMANDS[args.command](args)
