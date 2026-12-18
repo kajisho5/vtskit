@@ -184,7 +184,14 @@ oncemore writing its discs with vtskit.
 * `vtskit.nav` fills the navigation packs of a VOB: the PCI (times) and DSI
   (where the VOBU and its reference pictures end, where the VOBUs 0.5 s to
   120 s away start, where its sound and subtitles start). `vtskit.ps` reads
-  the program stream for both.
+  the program stream for both. Since 0.7.1 it reads the packs 512 at a
+  time and looks only at the start codes that matter (a slice's are skipped
+  in one search), `vtskit.subtitles.mux` reads its stream once instead of
+  twice, and a mapped title is written out from the map between its
+  navigation packs: about a third less time for a title muxed with
+  subtitles and written, half for the titleset alone, with the same bytes
+  (`tests/test_ps_identity.py` holds a synthetic stream's results to
+  0.7.0's).
 * `vtskit.ifo` reads where each chapter of each title starts, as a sector of
   the disc, from the IFO files.
 * `vtskit.plan` plans a long programme (a day of sessions, 1 to 4 hours)

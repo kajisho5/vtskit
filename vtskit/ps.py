@@ -15,6 +15,7 @@ use of private streams is described at https://dvdnav.mplayerhq.hu/dvdinfo/.
 
 import bisect
 import mmap
+import re
 
 from .errors import VtsError
 
@@ -28,6 +29,10 @@ SUB_LPCM = range(0xA0, 0xA8)
 
 # the start codes that end a picture's data
 _PICTURE, _SEQ, _EXT, _GOP, _SEQ_END = 0x00, 0xB3, 0xB5, 0xB8, 0xB7
+
+# the start codes read here: those that end a picture's data, and the
+# extension (a picture's repeat_first_field); a slice's are skipped
+_CODES = re.compile(rb"\x00\x00\x01[\x00\xb3\xb5\xb7\xb8]")
 
 # frame_rate_code: 90 kHz ticks per frame
 _FRAME = {1: 3753.75, 2: 3750, 3: 3600, 4: 3003, 5: 3000, 6: 1800, 7: 1501.5, 8: 1500}
@@ -56,41 +61,64 @@ class Pack:
         self.sector, self.scr, self.nav, self.pes = sector, scr, nav, pes
 
 
-def iter_packs(data):
-    """The packs of a stream (bytes, a bytearray or an mmap), one by one."""
+# packs are read a block at a time: one slice of the stream (an mmap's or a
+# ps.Mapped file's) for 512 packs, not one a pack
+_BLOCK = 512 * SECTOR
+
+
+def _blocks(data, n):
+    """(offset, bytes) of the stream's first `n` bytes in blocks of whole
+    packs."""
+    for a in range(0, n, _BLOCK):
+        b = data[a:min(a + _BLOCK, n)]
+        yield a, b if type(b) is bytes else bytes(b)
+
+
+def _parse(data):
+    """(sector, SCR, navigation pack?, packets, the pack's bytes) of each
+    pack; a packet is (stream id, sub-stream, PTS, payload start, payload
+    end, frames, LPCM format byte), its payload as offsets in the pack."""
     if len(data) % SECTOR:
         raise VtsError(f"the stream is not whole 2048-byte packs ({len(data)} bytes)")
-    for i in range(len(data) // SECTOR):
-        base = i * SECTOR
-        p = data[base:base + SECTOR]
-        if p[:4] != b"\x00\x00\x01\xba" or (p[4] >> 6) != 1:
-            raise VtsError(f"sector {i} is not an MPEG-2 pack")
-        scr = ((p[4] >> 3) & 7) << 30 | (p[4] & 3) << 28 | p[5] << 20 | \
-            (p[6] >> 3) << 15 | (p[6] & 3) << 13 | p[7] << 5 | p[8] >> 3
-        o = 14 + (p[13] & 7)
-        pes, nav = [], False
-        while o + 6 <= SECTOR and p[o:o + 3] == b"\x00\x00\x01":
-            sid = p[o + 3]
-            n = int.from_bytes(p[o + 4:o + 6], "big")
-            end = o + 6 + n
-            if end > SECTOR:
-                raise VtsError(f"sector {i}: a packet runs past the pack")
-            if sid == 0xBF:
-                nav = True
-            elif sid == 0xE0 or sid == 0xBD or 0xC0 <= sid <= 0xDF:
-                pts = _pts(p, o + 9) if p[o + 7] & 0x80 else None
-                start = o + 9 + p[o + 8]
-                sub, frames, lpcm = None, None, None
-                if sid == 0xBD:
-                    sub = p[start]
-                    if sub in SUB_AC3 or sub in SUB_DTS or sub in SUB_LPCM:
-                        frames = p[start + 1]
-                    if sub in SUB_LPCM and start + 5 < end:
-                        lpcm = p[start + 5]
-                    start += 1
-                pes.append(Pes(sid, sub, pts, base + start, base + end, frames, lpcm))
-            o = end
-        yield Pack(i, scr, nav, pes)
+    i = 0
+    for a, blk in _blocks(data, len(data)):
+        for q in range(0, len(blk), SECTOR):
+            p = blk[q:q + SECTOR]
+            if p[:4] != b"\x00\x00\x01\xba" or (p[4] >> 6) != 1:
+                raise VtsError(f"sector {i} is not an MPEG-2 pack")
+            scr = ((p[4] >> 3) & 7) << 30 | (p[4] & 3) << 28 | p[5] << 20 | \
+                (p[6] >> 3) << 15 | (p[6] & 3) << 13 | p[7] << 5 | p[8] >> 3
+            o = 14 + (p[13] & 7)
+            pes, nav = [], False
+            while o + 6 <= SECTOR and p[o:o + 3] == b"\x00\x00\x01":
+                sid = p[o + 3]
+                end = o + 6 + (p[o + 4] << 8 | p[o + 5])
+                if end > SECTOR:
+                    raise VtsError(f"sector {i}: a packet runs past the pack")
+                if sid == 0xBF:
+                    nav = True
+                elif sid == 0xE0 or sid == 0xBD or 0xC0 <= sid <= 0xDF:
+                    pts = _pts(p, o + 9) if p[o + 7] & 0x80 else None
+                    start = o + 9 + p[o + 8]
+                    if sid == 0xBD:
+                        sub = p[start]
+                        frames = p[start + 1] if 0x80 <= sub < 0x90 or 0xA0 <= sub < 0xA8 else None
+                        lpcm = p[start + 5] if 0xA0 <= sub < 0xA8 and start + 5 < end else None
+                        pes.append((sid, sub, pts, start + 1, end, frames, lpcm))
+                    else:                   # (video, MPEG sound)
+                        pes.append((sid, None, pts, start, end, None, None))
+                o = end
+            yield i, scr, nav, pes, p
+            i += 1
+
+
+def iter_packs(data):
+    """The packs of a stream (bytes, a bytearray or an mmap), one by one."""
+    base = 0
+    for i, scr, nav, pes, _ in _parse(data):
+        yield Pack(i, scr, nav, [Pes(sid, sub, pts, base + start, base + end, frames, lpcm)
+                                 for sid, sub, pts, start, end, frames, lpcm in pes])
+        base += SECTOR
 
 
 def read_packs(data):
@@ -110,17 +138,20 @@ def _only_padding(p):
 
 def has_padding(data):
     """Whether the stream has packs of padding alone."""
-    return any(_only_padding(data[i * SECTOR:(i + 1) * SECTOR]) for i in range(len(data) // SECTOR))
+    return any(_only_padding(blk[q:q + SECTOR])
+               for _, blk in _blocks(data, len(data) // SECTOR * SECTOR)
+               for q in range(0, len(blk), SECTOR))
 
 
 def drop_padding(data):
     """The stream without its packs of padding alone (spumux leaves some;
     a VOB has none). Every other pack keeps its order."""
     out = bytearray()
-    for i in range(len(data) // SECTOR):
-        p = data[i * SECTOR:(i + 1) * SECTOR]
-        if not _only_padding(p):
-            out += p
+    for _, blk in _blocks(data, len(data) // SECTOR * SECTOR):
+        for q in range(0, len(blk), SECTOR):
+            p = blk[q:q + SECTOR]
+            if not _only_padding(p):
+                out += p
     return out
 
 
@@ -193,11 +224,29 @@ class Mapped:
         self.patches[start] = value
 
     def write(self, f, start=0, stop=None, block=1 << 23):
-        """Copy [start, stop) of the stream, as patched, into the open file `f`."""
+        """Copy [start, stop) of the stream, as patched, into the open file `f`:
+        the stretches no patch touches straight from the map, those that
+        patches touch (each run of overlapping patches) as patched."""
         stop = len(self.map) if stop is None else stop
-        for a in range(start, stop, block):
-            b = min(a + block, stop)
-            f.write(self[a:b])
+        spans = []                                      # the patches' runs, [first, end)
+        for o in self.offsets:
+            e = o + len(self.patches[o])
+            if spans and o <= spans[-1][1]:
+                spans[-1][1] = max(spans[-1][1], e)
+            else:
+                spans.append([o, e])
+        k, at = 0, start
+        with memoryview(self.map) as view:
+            while at < stop:
+                while k < len(spans) and spans[k][1] <= at:
+                    k += 1
+                if k < len(spans) and spans[k][0] <= at:
+                    b = min(spans[k][1], stop)
+                    f.write(self[at:b])
+                else:
+                    b = min(spans[k][0] if k < len(spans) else stop, stop, at + block)
+                    f.write(view[at:b])
+                at = b
 
 
 class Picture:
@@ -228,28 +277,50 @@ class _Video:
         self.gop_closed = None       # the closed_gop of the group header just read
 
     def feed(self, chunk, sector, pts):
-        buf = self.tail + chunk
-        n_tail = len(self.tail)
+        tail = self.tail
+        n_tail = len(tail)
+        buf = tail + chunk if n_tail else chunk
         secs = self.tail_sectors
+        n = len(buf)
+        # every start code is read but those in the last 8 bytes (read when
+        # the rest has come); only the ones that matter here are visited, a
+        # slice's start codes skipped by the search
+        resume = buf.find(b"\x00\x00\x01", n - 8 if n > 8 else 0)
+        if resume < 0:
+            resume, limit = (n - 2 if n > 2 else 0), n     # a start code may begin in the last bytes
+        else:
+            limit = resume
+        used = False
+        m = _CODES.search(buf, 0, limit + 3)                # (one starting before `limit`)
+        if m is not None:
+            used = self._read(buf, m, limit, n_tail, secs, sector, pts)
+        j = resume - 1
+        if j >= 0:
+            self.before = secs[j] if j < n_tail else sector
+        if resume >= n_tail:
+            self.pending_pts = pts if not used else None
+            self.tail_sectors = [sector] * (n - resume)
+        else:
+            self.tail_sectors = secs[resume:] + [sector] * len(chunk)
+        self.tail = buf[resume:]
+        self.last_sector = sector
 
+    def _read(self, buf, m, limit, n_tail, secs, sector, pts):
+        """Read the start codes of `buf` from the match `m` on, those that
+        begin before `limit`: whether the packet's PTS went to a picture."""
         def sector_of(pos):
             if pos < 0:
                 return self.before
             return secs[pos] if pos < n_tail else sector
 
         used = False
-        k = 0
-        while True:
-            k = buf.find(b"\x00\x00\x01", k)
-            if k < 0:
-                resume = max(len(buf) - 2, 0)        # a start code may begin in the last bytes
-                break
-            if k + 9 > len(buf):                     # read it when the rest has come
-                resume = k
+        search = _CODES.search
+        while m is not None:
+            k = m.start()
+            if k >= limit:
                 break
             code = buf[k + 3]
-            if code in (_PICTURE, _SEQ, _GOP, _SEQ_END) and self.pictures and \
-                    self.pictures[-1].end is None:
+            if code != _EXT and self.pictures and self.pictures[-1].end is None:
                 self.pictures[-1].end = sector_of(k - 1)
             if code == _SEQ and self.frame is None:
                 self.frame = _FRAME.get(buf[k + 7] & 0x0F)
@@ -276,13 +347,8 @@ class _Video:
                 self.pictures.append(picture)
             elif code == _EXT and self.pictures and (buf[k + 4] >> 4) == 8:
                 self.pictures[-1].fields = 3 if buf[k + 7] & 0x02 else 2
-            k += 3
-        self.before = sector_of(resume - 1)
-        if resume >= n_tail:
-            self.pending_pts = pts if not used else None
-        self.tail = buf[resume:]
-        self.tail_sectors = [sector_of(j) for j in range(resume, len(buf))]
-        self.last_sector = sector
+            m = search(buf, k + 3)
+        return used
 
     def close(self):
         if self.pictures and self.pictures[-1].end is None:
@@ -394,27 +460,40 @@ class Stream:
         return max(e for e in ends if e is not None)
 
 
-def scan(data):
-    """Read a stream (bytes, a bytearray or an mmap) in one pass."""
+def scan(data, packs=None):
+    """Read a stream (bytes, a bytearray or an mmap) in one pass; each pack
+    read is also appended to the list `packs` when one is given (what
+    `read_packs` returns, in the same pass)."""
     out = Stream()
     video, spu = _Video(), _Subpictures()
-    for pk in iter_packs(data):
+    feed, navs, audio, lpcm = video.feed, out.navs, out.audio, out.lpcm
+    base = 0
+    for i, scr, nav, pes, p in _parse(data):
+        if packs is not None:
+            packs.append(Pack(i, scr, nav, [Pes(sid, sub, pts, base + start, base + end, frames, fmt)
+                                            for sid, sub, pts, start, end, frames, fmt in pes]))
+        if nav:
+            navs.append((i, scr))
+        for sid, sub, pts, start, end, frames, fmt in pes:
+            if sid == 0xE0:
+                feed(p[start:end], i, pts)
+            elif sid == 0xBD and 0x20 <= sub < 0x40:            # SUB_SPU
+                spu.feed(sub, data[base + start:base + end], i, pts)
+            else:                                               # (sound: 0xBD, 0xC0-0xDF)
+                key = (0xBD, sub) if sid == 0xBD else (sid, None)
+                packets = audio.get(key)
+                if packets is None:
+                    packets = audio[key] = []
+                packets.append((i, pts, frames))
+                if fmt is not None:
+                    lpcm.setdefault(sub, set()).add(fmt)
+                if sid != 0xBD:
+                    m = out.mpeg_audio.get(sid)
+                    if m is None:
+                        m = out.mpeg_audio[sid] = [0, bytes(data[base + start:base + start + 4])]
+                    m[0] += end - start
         out.sectors += 1
-        if pk.nav:
-            out.navs.append((pk.sector, pk.scr))
-        for e in pk.pes:
-            if e.sid == 0xE0:
-                video.feed(bytes(data[e.start:e.end]), pk.sector, e.pts)
-            elif e.sid == 0xBD and e.sub in SUB_SPU:
-                spu.feed(e.sub, data[e.start:e.end], pk.sector, e.pts)
-            elif e.sid == 0xBD or 0xC0 <= e.sid <= 0xDF:
-                key = (0xBD, e.sub) if e.sid == 0xBD else (e.sid, None)
-                out.audio.setdefault(key, []).append((pk.sector, e.pts, e.frames))
-                if e.lpcm is not None:
-                    out.lpcm.setdefault(e.sub, set()).add(e.lpcm)
-                if e.sid != 0xBD:
-                    m = out.mpeg_audio.setdefault(e.sid, [0, bytes(data[e.start:e.start + 4])])
-                    m[0] += e.end - e.start
+        base += SECTOR
     video.close()
     out.pictures, out.frame = video.pictures, video.frame
     out.sequence = video.sequence
