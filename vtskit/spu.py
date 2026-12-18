@@ -35,6 +35,8 @@ class Overlay:
     @classmethod
     def from_rects(cls, width, height, rects, code=1):
         """Code `code` inside each (x0, y0, x1, y1) (x1, y1 exclusive), 0 elsewhere."""
+        if not 0 <= code <= 3:
+            raise VtsError("a subpicture pixel is 0 to 3")
         rows = []
         for y in range(height):
             row = bytearray(width)
@@ -121,6 +123,9 @@ def encode(overlay, forced=True, colours=(0, 0, 0, 0), contrasts=(0, 0, 0, 0), a
             raise VtsError("the overlay is blank")
         lx0, ly0, lx1, ly1 = box                     # in the picture
         x0, y0, x1, y1 = box                         # on the screen
+        if not (x1 < 1 << 10 and y1 < 1 << 10):
+            raise VtsError(f"a picture of {overlay.width}x{overlay.height} with pixels out to"
+                           f" ({x1}, {y1}) is off the screen")
     else:
         lx0, ly0, lx1, ly1 = 0, 0, overlay.width - 1, overlay.height - 1
         x0, y0 = at

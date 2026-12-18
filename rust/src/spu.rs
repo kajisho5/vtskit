@@ -52,6 +52,9 @@ impl Overlay {
 
     /// Code `code` inside each (x0, y0, x1, y1) (x1, y1 exclusive), 0 elsewhere.
     pub fn from_rects(width: i64, height: i64, rects: &[(i64, i64, i64, i64)], code: i64) -> Result<Overlay> {
+        if !(0..=3).contains(&code) {
+            return vts("a subpicture pixel is 0 to 3");
+        }
         let mut pixels = Vec::with_capacity((width.max(0) * height.max(0)) as usize);
         for y in 0..height {
             let mut row = vec![0u8; width.max(0) as usize];
@@ -159,6 +162,10 @@ pub fn encode(overlay: &Overlay, forced: bool, colours: &[i64], contrasts: &[i64
             let Some(b) = overlay.bounds() else { return vts("the overlay is blank") };
             (lx0, ly0, lx1, ly1) = b; // in the picture
             (x0, y0, x1, y1) = b; // on the screen
+            if !(x1 < 1 << 10 && y1 < 1 << 10) {
+                return vts(format!("a picture of {}x{} with pixels out to ({x1}, {y1}) is off the screen",
+                                   overlay.width, overlay.height));
+            }
         }
         Some((ax, ay)) => {
             (lx0, ly0, lx1, ly1) = (0, 0, overlay.width - 1, overlay.height - 1);

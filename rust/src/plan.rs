@@ -266,7 +266,7 @@ pub fn parse_time(text: &str) -> Result<f64> {
         }
         let whole = int_str(h.unwrap_or("0")).mul_add(3600, &m.mul_add(60, &Int::S(0)));
         let Some(whole) = whole.to_f64() else {
-            return uncaught("OverflowError", "int too large to convert to float");
+            return not_a_time(); // hours beyond a float
         };
         return Ok(whole + s);
     }
@@ -424,6 +424,22 @@ impl Default for Options {
 pub fn plan(chapters: &Chapters, duration: f64, o: &Options) -> Result<Plan> {
     if !duration.is_finite() || duration <= 0.0 {
         return vts("the programme needs a length above zero");
+    }
+    // (the bitrates of a programme this short, or the bytes of one this
+    // long, are beyond a float)
+    if !((DVD9.bytes() as f64 * 8.0 / duration).is_finite() && (duration * MAX_MUX as f64).is_finite()) {
+        return vts(format!("a programme of {} s cannot be planned", float_repr(duration)));
+    }
+    for (name, v) in [("floor", o.floor), ("audio", o.audio), ("audio_tracks", o.audio_tracks),
+                      ("subtitles", o.subtitles), ("reserve", o.reserve), ("margin", o.margin)] {
+        if let N::F(x) = v {
+            if !x.is_finite() {
+                return vts(format!("{name} {} is not a finite number", float_repr(x)));
+            }
+        }
+    }
+    if !o.audio.mul(o.audio_tracks).f().is_finite() {
+        return vts("audio * audio_tracks is not a finite number");
     }
     let zero = N::I(0);
     if o.floor.le(zero) || o.audio.lt(zero) || o.audio_tracks.lt(zero) || o.subtitles.lt(zero) || o.reserve.lt(zero)

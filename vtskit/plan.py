@@ -131,7 +131,10 @@ def parse_time(text):
         h, mm, ss = m.groups()
         if (h is not None and int(mm) > 59) or float(ss) >= 60:
             raise VtsError(f"not a time: {text!r}")
-        return int(h or 0) * 3600 + int(mm) * 60 + float(ss)
+        try:
+            return int(h or 0) * 3600 + int(mm) * 60 + float(ss)
+        except OverflowError:               # hours beyond a float
+            raise VtsError(f"not a time: {text!r}") from None
     try:
         v = float(t)
     except ValueError:
@@ -167,10 +170,11 @@ def _sessions(chapters, duration):
         if isinstance(c, Session):
             out.append(c)
         elif isinstance(c, (int, float)):
-            out.append(Session(float(c)))
+            out.append(Session(_float(c, f"a chapter at {c} s")))
         else:
             start, label = c
-            out.append(Session(float(start) if not isinstance(start, str) else parse_time(start), label))
+            out.append(Session(_float(start, f"a chapter at {start} s") if not isinstance(start, str)
+                               else parse_time(start), label))
     for s in out:
         if not math.isfinite(s.start) or s.start < 0:
             raise VtsError(f"a chapter at {s.start} s, before the start")
@@ -195,9 +199,20 @@ def plan(chapters, duration, disc="auto", *, audio=DEFAULT_AUDIO, audio_tracks=1
     "dvd9", or "auto": DVD-5 when it meets the floor there, else DVD-9).
     `audio` is one sound track's bitrate, `subtitles` all subtitle streams'
     together, `floor` the lowest average video bitrate called acceptable."""
-    duration = float(duration)
+    duration = _float(duration, "the programme's length")
     if not math.isfinite(duration) or duration <= 0:
         raise VtsError("the programme needs a length above zero")
+    # (the bitrates of a programme this short, or the bytes of one this
+    # long, are beyond a float)
+    if not (math.isfinite(DISCS["dvd9"].bytes * 8 / duration) and math.isfinite(duration * MAX_MUX)):
+        raise VtsError(f"a programme of {duration!r} s cannot be planned")
+    for name, v in (("floor", floor), ("audio", audio), ("audio_tracks", audio_tracks), ("subtitles", subtitles),
+                    ("reserve", reserve), ("margin", margin)):
+        if isinstance(v, (int, float)) and not math.isfinite(_float(v, name)):
+            raise VtsError(f"{name} {v!r} is not a finite number")
+    if isinstance(audio, (int, float)) and isinstance(audio_tracks, (int, float)) and \
+            not math.isfinite(_float(audio * audio_tracks, "audio * audio_tracks")):
+        raise VtsError("audio * audio_tracks is not a finite number")
     if floor <= 0 or audio < 0 or audio_tracks < 0 or subtitles < 0 or reserve < 0 or not 0 <= margin < 1:
         raise VtsError("bitrates, the reserve and the margin cannot be negative")
     if floor > MAX_VIDEO:
@@ -212,6 +227,14 @@ def plan(chapters, duration, disc="auto", *, audio=DEFAULT_AUDIO, audio_tracks=1
     if disc not in DISCS:
         raise VtsError(f"no disc {disc!r}; one of {', '.join(DISCS)} or auto")
     return _plan(sessions, duration, DISCS[disc], audio * audio_tracks, subtitles, floor, reserve, margin)
+
+
+def _float(v, what):
+    """float(v), a VtsError when an int is beyond a float."""
+    try:
+        return float(v)
+    except OverflowError:
+        raise VtsError(f"{what} is beyond a float") from None
 
 
 def _room(disc, reserve, margin):

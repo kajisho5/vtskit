@@ -49,7 +49,7 @@ from .errors import VtsError
 CODE_REG, SCRATCH, SCRATCH2 = 15, 14, 13
 PAD_TARGETS = 30           # cross-titleset targets per video manager pad chain (128 commands)
 
-_TOKEN = re.compile(r"\s*(?:(\d+)|([A-Za-z_]\w*)|(==|!=|<=|>=|\+=|-=|\*=|/=|%=|&=|\|=|\^=|[-+*/%&|^<>=(){};,]))")
+_TOKEN = re.compile(r"\s*(?:(\d+)|([A-Za-z_]\w*)|(\|\||&&|==|!=|<=|>=|\+=|-=|\*=|/=|%=|&=|\|=|\^=|[-+*/%&|^<>=(){};,]))")
 _COMPARE = {"==": vm.EQ, "eq": vm.EQ, "!=": vm.NE, "ne": vm.NE, ">=": vm.GE, "ge": vm.GE,
             ">": vm.GT, "gt": vm.GT, "<=": vm.LE, "le": vm.LE, "<": vm.LT, "lt": vm.LT}
 _MIRROR = {vm.EQ: vm.EQ, vm.NE: vm.NE, vm.GE: vm.LE, vm.LE: vm.GE, vm.GT: vm.LT, vm.LT: vm.GT}
@@ -199,6 +199,8 @@ class _Parser:
                 resume = 1
                 if len(words) >= 2 and words[-2] == "resume":
                     resume, words = words[-1], words[:-2]
+                    if not isinstance(resume, int):
+                        raise VtsError(f"call ... resume {resume!r}: the cell to resume at is a number")
                 return Call(words, resume)
             return Jump(words)
         if tok in ("resume", "exit", "break"):
@@ -255,6 +257,8 @@ class _Parser:
         if tok == "random":
             self.take("(")
             n = self.take()
+            if not isinstance(n, int):
+                raise VtsError(f"random({n!r}): random takes a number")
             self.take(")")
             return Random(n)
         if tok in _SYSTEM:
@@ -312,7 +316,15 @@ class Disc:
             raise VtsError(f"{where} has no {kind} menu")
         return menus.entries[kind]
 
+    @staticmethod
+    def _pad_chapter(ttn, pttn):
+        """A jump through a pad carries the chapter in GPRM 15's low byte."""
+        if pttn > 255:
+            raise VtsError(f"chapter {pttn} of title {ttn}: a jump into another titleset reaches"
+                           " chapters 1 to 255")
+
     def _vts_code(self, vts, ttn, pttn):
+        self._pad_chapter(ttn, pttn)
         self.vts_targets.setdefault(vts, set()).add((ttn, pttn))
         return 0x8000 | ttn << 8 | pttn
 
@@ -332,6 +344,7 @@ class Disc:
             # another titleset: through a pad chain of the video manager (a
             # title cannot JumpSS: it calls the chain, which jumps on)
             self._global(vts, ttn)
+            self._pad_chapter(ttn, pttn)
             code, pgcn = self._vmgm_pad((vts, ttn, pttn))
             go = vm.jump_ss_vmgm_pgc(pgcn) if domain == "vtsm" else vm.call_ss_vmgm_pgc(pgcn)
             return [vm.set_gprm(CODE_REG, vm.MOV, code), go]
