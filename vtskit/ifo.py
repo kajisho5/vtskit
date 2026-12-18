@@ -57,9 +57,16 @@ def chapter_cells(ifo):
                     raise VtsError(f"title {ttn} chapter {ch} points at no program")
                 pgc = pgcit + _u32(ifo, pgcit + 8 + 8 * (pgcn - 1) + 4)
                 _check(ifo, pgc, 0xEC, f"program chain {pgcn}")
+                programs, cells = ifo[pgc + 2], ifo[pgc + 3]    # (dvdinfo pgc.html: the counts)
+                if pgn > programs:
+                    raise VtsError(f"title {ttn} chapter {ch} points at program {pgn} of program chain"
+                                   f" {pgcn}, which has {programs}")
                 entry = pgc + _u16(ifo, pgc + 0xE6) + pgn - 1
                 _check(ifo, entry, 1, f"program {pgn} of program chain {pgcn}")
                 cell = ifo[entry]                       # the program's entry cell
+                if not 1 <= cell <= cells:
+                    raise VtsError(f"program {pgn} of program chain {pgcn} enters cell {cell}, which"
+                                   f" has {cells}")
                 cpb = pgc + _u16(ifo, pgc + 0xE8) + 24 * (cell - 1)
                 _check(ifo, cpb, 24, f"cell {cell} of program chain {pgcn}")
                 out.append((ttn, ch, _u32(ifo, cpb + 8)))
@@ -89,6 +96,7 @@ def vts_bases(ifo_bytes):
         name = f"VTS_{vts:02d}_0.IFO"
         if name not in ifo_bytes:
             raise VtsError(f"the title table names titleset {vts}, and {name} is missing")
+        _check(ifo_bytes[name], 0xC4, 4, f"where the title VOBs start in {name}")
         out[vts] = start + _u32(ifo_bytes[name], 0xC4)
     return out
 

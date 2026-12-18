@@ -375,6 +375,14 @@ def spu_cases():
             ("rectangles backwards and negative", {"picture": rects_overlay(64, 8, [(10, 0, 5, 4), (-4, 2, -1, 3)])}),
             ("a code of 4", {"picture": rects_overlay(64, 8, [(1, 1, 5, 4)], 4)}),
             ("a code of 300", {"picture": rects_overlay(64, 8, [(1, 1, 5, 4)], 300)}),
+            ("a code of 4, no rectangles", {"picture": rects_overlay(64, 8, [], 4)}),
+            ("a code of -1", {"picture": rects_overlay(64, 8, [(1, 1, 5, 4)], -1)}),
+            ("a code of 3", {"picture": rects_overlay(64, 8, [(1, 1, 5, 4)], 3)}),
+            ("bounds out to x 1500", {"picture": rects_overlay(2000, 8, [(1400, 1, 1501, 4)])}),
+            ("bounds out to y 1100", {"picture": rects_overlay(8, 1200, [(1, 1000, 4, 1101)])}),
+            ("bounds out to x 1023", {"picture": rects_overlay(2000, 8, [(1000, 1, 1024, 4)])}),
+            ("bounds out to x 1024", {"picture": rects_overlay(2000, 8, [(1000, 1, 1025, 4)])}),
+            ("a wide picture, pixels on the screen", {"picture": rects_overlay(2000, 8, [(700, 1, 720, 4)])}),
             ("pixels over 3", {"picture": {"width": 2, "height": 1, "pixels": "0104"}}),
             ("too few pixels", {"picture": {"width": 2, "height": 2, "pixels": "0101"}}),
             ("blank", {"picture": rects_overlay(64, 8, [])}),
@@ -764,7 +772,10 @@ JUMPS = (
     "jump prev pgc;", "jump pgc top;", "jump pgc tail;", "jump up pgc;", "jump next program;", "jump prev program;",
     "jump program top;", "jump next cell;", "jump prev cell;", "jump cell top;", "jump next;", "jump;",
     "jump title 1 2;", "jump nowhere;", "jump title 1 chapter;", "jump title 3 chapter 0;", "jump title 1 chapter 1024;",
-    "jump title 0;", "jump title 100000000000000000000;", "g1 = 3; jump menu 2;", "g1 = 3; jump title 1;",
+    "jump title 0;", "jump title 100000000000000000000;", "jump title 3 chapter 255;", "jump title 3 chapter 256;",
+    "jump title 2 chapter 300;", "jump titleset 2 title 2 chapter 255;", "jump titleset 2 title 2 chapter 256;",
+    "jump titleset 2 title 1 chapter 99999999999999999999999;", "if (g1 == 1 || g2 == 2 && g3 == 3) exit;",
+    "if (g1 == 1 ||| g2 == 2) exit;", "if (g1 == 1 &&& g2 == 2) exit;", "g1 = random(random);", "g1 = random(-1);", "g1 = 3; jump menu 2;", "g1 = 3; jump title 1;",
     "audio = 1; jump cell 1;", "jump titleset 1 title 2;", "jump titleset 3 title 1 chapter 2;")
 CALLS = ("call menu;", "call menu entry ptt;", "call menu entry root resume 3;", "call menu resume 0;",
          "call menu resume 256;", "call menu resume x;", "call vmgm menu;", "call vmgm menu 2;",
@@ -901,6 +912,12 @@ def plan_cases():
         ([0, 1.5, 3599.4], 3599.9), ([[0, "end"]], 0.5), ([0, 86399.5], 86400), ([0, 359999.5], 360000))))
     yield jobs("auto between the discs", *({"chapters": [], "duration": dur, "floor": 3_500_000}
                                            for dur in (9000, 9600, 9676, 9677, 9700, 17000, 17600, 17700, 18000)))
+    yield jobs("options not finite", *({"chapters": [], "duration": 7200, **kw} for kw in (
+        {"reserve": float("nan")}, {"floor": float("nan")}, {"subtitles": float("nan")}, {"audio": float("inf")},
+        {"audio": float("-inf")}, {"margin": float("nan")}, {"floor": float("inf")}, {"reserve": float("inf")},
+        {"audio_tracks": float("inf")}, {"audio": 1e308, "audio_tracks": 10}, {"audio": 0, "audio_tracks": float("inf")})))
+    yield jobs("durations at the edge of a float", *({"chapters": [], "duration": d} for d in (
+        2e-298, 3e-298, 1e-290, 1.7e301, 1.8e301, 1e301, float("nan"), float("inf"), 2 ** 62)))
     yield jobs("an empty job", {})
 
 
@@ -1018,6 +1035,10 @@ def ifo_cases(p, title, menu):
     yield folder("a chapter of program chain 2000", [(T, put(first, ">H", 2000))])
     yield folder("a chapter of program 300", [(T, put(first + 2, ">H", 300))])
     yield folder("a program entering cell 0", [(T, put(pgc + struct.unpack_from(">H", vts, pgc + 0xE6)[0], ">B", 0))])
+    yield folder("a program entering one cell past the last", [(T, put(
+        pgc + struct.unpack_from(">H", vts, pgc + 0xE6)[0], ">B", vts[pgc + 3] + 1))])
+    yield folder("a chapter of one program past the last", [(T, put(first + 2, ">H", vts[pgc + 2] + 1))])
+    yield folder("a chapter of the last program", [(T, put(first + 2, ">H", vts[pgc + 2]))])
     yield folder("a program entering cell 255", [(T, put(pgc + struct.unpack_from(">H", vts, pgc + 0xE6)[0], ">B", 255))])
     yield folder("a chapter table of 50 titles", [(T, put(ptt, ">H", 50))])
     yield folder("a chapter table ending early", [(T, put(ptt + 4, ">I", 9))])

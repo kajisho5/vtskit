@@ -170,14 +170,22 @@ oncemore writing its discs with vtskit.
   to 5 bytes left over, too few for a padding packet, could not be written
   (units of 2014 to 2018 bytes, 4038 to 4042, and so on); those bytes now
   go into the packet's header as stuffing, as spumux was observed to write
-  them, and every other unit is packed as before.
+  them, and every other unit is packed as before. Since 0.7.3 an overlay
+  whose pixels reach past 1023 across or down (the unit's display area) is
+  a VtsError, as a picture placed there already was, and
+  `Overlay.from_rects` takes codes 0 to 3 only.
 * `vtskit.lang` compiles dvdauthor's command language (`jump title 2;`,
   `if (g5 != 0) { button = g5; }`, `call menu entry root;`) for the domain
   a text runs in, to the same commands dvdauthor writes for it: a tool
   that already speaks the language, as oncemore does, keeps its text. A
   button of several commands, a menu's or a title's, runs them from the
   program chain's post through a dispatcher, and a jump to a chapter of another titleset goes through pad
-  program chains, as dvdauthor's "jumppads" do.
+  program chains, as dvdauthor's "jumppads" do. Conditions join with `or`
+  or `||` and with `and` or `&&`; until 0.7.3 `||` and `&&` were not read.
+  Since 0.7.3 a word where a number belongs (`random(g2)`, `call menu
+  resume x`) is a VtsError, and so is a jump through a pad to a chapter
+  over 255, which the pad's code cannot carry (it used to land on another
+  chapter without a word).
 * `vtskit.vmg` writes the video manager: VIDEO_TS.IFO and its BUP, with
   the first-play commands, the table of titles and the titlesets'
   attributes, and VIDEO_TS.VOB with the title menu when there is one. With
@@ -198,7 +206,9 @@ oncemore writing its discs with vtskit.
   (`tests/test_ps_identity.py` holds a synthetic stream's results to
   0.7.0's).
 * `vtskit.ifo` reads where each chapter of each title starts, as a sector of
-  the disc, from the IFO files.
+  the disc, from the IFO files. A damaged IFO is a VtsError; since 0.7.3
+  that includes a titleset IFO cut short of its header, and a chapter whose
+  program or entry cell is past those its program chain counts.
 * `vtskit.plan` plans a long programme (a day of sessions, 1 to 4 hours)
   on one disc before it is encoded: from a chapter list, a line a session
   ("1:05:00 Panel"), and the programme's length, it gives the average video
@@ -209,6 +219,8 @@ oncemore writing its discs with vtskit.
   subtitles, a reserve for the file system and menus, a safety margin, the
   navigation packs and the pack headers are counted; the reasons are in
   [docs/adr/0001-bitrate-planner.md](docs/adr/0001-bitrate-planner.md).
+  Since 0.7.3 a length or a figure whose arithmetic goes beyond a float
+  (a programme of 1e-320 s, a reserve of NaN) is a VtsError.
 * `tests/dvdnav_sim.py` plays a disc with libdvdnav through ctypes: titles,
   chapters, menus and buttons, sound and subtitle tracks, and angles.
 

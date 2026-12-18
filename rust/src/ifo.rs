@@ -74,9 +74,19 @@ pub fn chapter_cells(ifo: &[u8]) -> Result<Vec<(i64, i64, i64)>> {
                 }
                 let pgc = pgcit + u32_(ifo, pgcit + 8 + 8 * (pgcn - 1) + 4)?;
                 check(ifo, pgc, 0xEC, &format!("program chain {pgcn}"))?;
+                // (dvdinfo pgc.html: the counts of programs and cells)
+                let (programs, cells) = (ifo[pgc as usize + 2] as i64, ifo[pgc as usize + 3] as i64);
+                if pgn > programs {
+                    return Err(Fail::Vts(format!(
+                        "title {ttn} chapter {ch} points at program {pgn} of program chain {pgcn}, which has {programs}")));
+                }
                 let entry = pgc + u16_(ifo, pgc + 0xE6)? + pgn - 1;
                 check(ifo, entry, 1, &format!("program {pgn} of program chain {pgcn}"))?;
                 let cell = ifo[entry as usize] as i64; // the program's entry cell
+                if !(1..=cells).contains(&cell) {
+                    return Err(Fail::Vts(format!(
+                        "program {pgn} of program chain {pgcn} enters cell {cell}, which has {cells}")));
+                }
                 let cpb = pgc + u16_(ifo, pgc + 0xE8)? + 24 * (cell - 1);
                 check(ifo, cpb, 24, &format!("cell {cell} of program chain {pgcn}"))?;
                 out.push((ttn, ch, u32_(ifo, cpb + 8)?));
@@ -132,6 +142,9 @@ pub fn vts_bases(files: &Ifos) -> Result<Vec<(i64, i64)>> {
         let Some(ifo) = get(files, &name) else {
             return vts(format!("the title table names titleset {v}, and {name} is missing"));
         };
+        if let Err(Fail::Vts(m)) = check(ifo, 0xC4, 4, &format!("where the title VOBs start in {name}")) {
+            return vts(m);
+        }
         match u32_(ifo, 0xC4) {
             Ok(base) => out.push((v, start + base)),
             Err(m) => return uncaught("struct.error", m),

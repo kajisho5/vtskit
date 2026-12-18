@@ -61,7 +61,7 @@ fn repr_opt(t: Option<&Tok>) -> String {
     t.map_or("None".to_string(), Tok::repr)
 }
 
-const OPS2: [&str; 12] = ["==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];
+const OPS2: [&str; 14] = ["||", "&&", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];
 const OPS1: &str = "-+*/%&|^<>=(){};,";
 
 fn digits(chars: &[char]) -> Int {
@@ -307,6 +307,9 @@ impl Parser {
                 if words.len() >= 2 && words[words.len() - 2].is("resume") {
                     resume = words[words.len() - 1].clone();
                     words.truncate(words.len() - 2);
+                    if !matches!(resume, Tok::Num(_)) {
+                        return vts(format!("call ... resume {}: the cell to resume at is a number", resume.repr()));
+                    }
                 }
                 return Ok(Stmt::Call(words, resume));
             }
@@ -391,6 +394,9 @@ impl Parser {
         if w == "random" {
             self.take(Some("("))?;
             let n = self.take(None)?;
+            if !matches!(n, Tok::Num(_)) {
+                return vts(format!("random({}): random takes a number", n.repr()));
+            }
             self.take(Some(")"))?;
             return Ok(Expr::Random(n));
         }
@@ -497,9 +503,18 @@ impl Disc {
         }
     }
 
-    fn vts_code(&mut self, vts_: i64, ttn: i64, pttn: &Int) -> Int {
+    /// A jump through a pad carries the chapter in GPRM 15's low byte.
+    fn pad_chapter(ttn: i64, pttn: &Int) -> Result<()> {
+        if *pttn > Int::small(255) {
+            return vts(format!("chapter {pttn} of title {ttn}: a jump into another titleset reaches chapters 1 to 255"));
+        }
+        Ok(())
+    }
+
+    fn vts_code(&mut self, vts_: i64, ttn: i64, pttn: &Int) -> Result<Int> {
+        Self::pad_chapter(ttn, pttn)?;
         self.vts_targets.entry(vts_).or_default().insert((ttn, pttn.clone()));
-        pttn.or_small(0x8000 | (ttn as i128) << 8)
+        Ok(pttn.or_small(0x8000 | (ttn as i128) << 8))
     }
 
     /// (code, PGC number) of the video manager pad that reaches `target`.
@@ -526,6 +541,7 @@ impl Disc {
             }
             // another titleset: through a pad chain of the video manager
             self.global(vts_, ttn)?;
+            Self::pad_chapter(ttn.as_i64().unwrap(), pttn)?;
             let target = (vts_.as_i64().unwrap(), ttn.as_i64().unwrap(), pttn.clone());
             let (code, pgcn) = self.vmgm_pad(target);
             let go = if domain == "vtsm" {
@@ -540,7 +556,7 @@ impl Disc {
             return Ok(vec![Item::Ins(vm::jump_tt(&Op::num(number))?)]);
         }
         self.menus(vts_)?;
-        let code = self.vts_code(vts_.as_i64().unwrap(), ttn.as_i64().unwrap(), pttn);
+        let code = self.vts_code(vts_.as_i64().unwrap(), ttn.as_i64().unwrap(), pttn)?;
         Ok(vec![Item::Ins(vm::set(CODE_REG, vm::MOV, &Op::Imm(code))?),
                 Item::Ins(vm::jump_ss_vtsm(&Op::Imm(vts_.clone()), &Op::num(1), &Op::num(vm::MENU_PTT))?)])
     }
@@ -939,7 +955,7 @@ impl Disc {
                 items.push(Item::Ins(vm::set(SCRATCH2, vm::MOV, &Op::num(k as i64 + 1))?));
                 let cond = vm::compare(&Op::Reg(SCRATCH as u8), vm::EQ, &Op::Reg(SCRATCH2 as u8))?;
                 if !pttn.is_zero() {
-                    let code = self.vts_code(*v, *ttn, pttn);
+                    let code = self.vts_code(*v, *ttn, pttn)?;
                     let set = vm::set(CODE_REG, vm::MOV, &Op::Imm(code))?;
                     let jump = vm::jump_ss_vtsm(&Op::num(*v), &Op::num(1), &Op::num(vm::MENU_PTT))?;
                     items.push(Item::If(vec![cond], vec![Item::Ins(set), Item::Ins(jump)], vec![]));
@@ -990,7 +1006,7 @@ mod tests {
     fn tokens_as_python_reads_them() {
         let t = tokens(" if (g1 == 1 || g2 >= 0x) ").unwrap();
         let words: Vec<String> = t.iter().map(|t| t.to_string()).collect();
-        assert_eq!(words, ["if", "(", "g1", "==", "1", "|", "|", "g2", ">=", "0", "x", ")"]);
+        assert_eq!(words, ["if", "(", "g1", "==", "1", "||", "g2", ">=", "0", "x", ")"]);
         assert_eq!(tokens("g١٢").unwrap(), vec![Tok::Word("g١٢".into())]);
         assert_eq!(tokens("jump é;").unwrap_err().to_string(), "cannot read the command at ' é;'");
     }
