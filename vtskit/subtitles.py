@@ -74,10 +74,16 @@ def mux(data, streams, lead=LEAD, out=None):
     of each subpicture stream added: `streams` is {stream number 0-31:
     [Cue]}. Returns a bytearray, or writes into the open file `out` and
     returns None (a title of gigabytes passes through in blocks)."""
-    packs = ps.read_packs(data)
+    packs = []
+    try:
+        stream = ps.scan(data, packs)              # (the packs read in the same pass)
+    except VtsError:
+        packs = ps.read_packs(data)                # the packs' own errors come first
+        if not packs or not packs[0].nav:
+            raise VtsError("the stream does not start with a navigation pack")
+        raise
     if not packs or not packs[0].nav:
         raise VtsError("the stream does not start with a navigation pack")
-    stream = ps.scan(data)
     s0 = nav.vobus(stream)[0].s_ptm
     scrs = [p.scr for p in packs]
     if any(b <= a for a, b in zip(scrs, scrs[1:])):
