@@ -18,7 +18,6 @@ navigation packs, which then point at the units (DSI SP_SYNCA).
 """
 
 import bisect
-import struct
 from dataclasses import dataclass
 
 from . import nav, ps, spu
@@ -45,28 +44,6 @@ def unit(cue):
         raise VtsError(f"a cue from {cue.start} to {cue.end} s")
     return spu.encode(cue.picture, cue.forced, cue.colours, cue.contrasts, (cue.x, cue.y),
                       stop=(cue.end - cue.start) * 90000)
-
-
-def _packets(unit_, pts, sub, scr, like):
-    """The packs carrying a unit, the first stamped `pts`, clocks from
-    `scr` + 1 on."""
-    out = []
-    remaining = unit_
-    first = True
-    while remaining:
-        room = ps.SECTOR - 14 - 6 - (3 + 5 if first else 3) - 1
-        chunk, remaining = remaining[:room], remaining[room:]
-        header = bytes([0x81, 0x80, 0x05]) + spu._pts(pts) if first else bytes([0x81, 0x00, 0x00])
-        pes = b"\x00\x00\x01\xbd" + struct.pack(">H", len(header) + 1 + len(chunk)) + header \
-            + bytes([sub]) + chunk
-        scr += 1
-        pack = spu._pack_header(scr, like) + pes
-        pad = ps.SECTOR - len(pack)
-        if pad:
-            pack += b"\x00\x00\x01\xbe" + struct.pack(">H", pad - 6) + b"\xff" * (pad - 6)
-        out.append(pack)
-        first = False
-    return out, scr
 
 
 def mux(data, streams, lead=LEAD, out=None):
@@ -111,7 +88,7 @@ def mux(data, streams, lead=LEAD, out=None):
     while k < len(packs):
         while e < len(events) and events[e][0] == k:
             _, pts, sub, u = events[e]
-            added, last_scr = _packets(u, pts, sub, last_scr, first)
+            added, last_scr = spu.packs(u, pts, sub, last_scr, first)
             if last_scr >= packs[k].scr:
                 raise VtsError(f"no room in the clock before pack {k} for the subpicture packs")
             for p in added:

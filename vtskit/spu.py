@@ -218,31 +218,59 @@ def insert(data, unit, pts, sub=0x20, after=0):
     inserted before), in packs of private stream 1, sub-stream `sub`,
     stamped `pts`, their clock going on from the pack before. Returns a new
     bytearray."""
-    packs = list(ps.iter_packs(data))
-    if not packs or not packs[0].nav:
+    packs_ = list(ps.iter_packs(data))
+    if not packs_ or not packs_[0].nav:
         raise VtsError("the stream does not start with a navigation pack")
-    nav = bytes(data[:ps.SECTOR])
-    scr = packs[after].scr
+    added, _ = packs(unit, pts, sub, packs_[after].scr, data[:ps.SECTOR])
     out = bytearray(data[:(1 + after) * ps.SECTOR])
+    for p in added:
+        out += p
+    out += data[(1 + after) * ps.SECTOR:]
+    return out
+
+
+def packs(unit, pts, sub, scr, like):
+    """The 2048-byte packs carrying a unit in private stream 1, sub-stream
+    `sub`, the first packet stamped `pts`, the packs' clocks `scr` + 1 on
+    (the pack header otherwise that of the pack `like`). Returns the packs
+    and the last clock.
+
+    A pack the unit does not fill ends in a padding packet (stream 0xBE),
+    which takes 6 bytes at least. When the last piece leaves 1 to 5 bytes,
+    too few for one, they go into its PES header as stuffing bytes (0xFF
+    after the header's fields, counted in its header data length; MPEG-2
+    allows up to 32). The descriptions say nothing of this case; it is what
+    spumux was observed to do (dvdauthor 0.7.2, subtitles of 2012 to 2020
+    and 4032 to 4044 bytes): its first packet carries 2016 bytes of a unit
+    (its header has a P-STD buffer field besides the PTS) and a later one
+    2024, and where the last piece leaves 2 or 4 bytes it writes no
+    padding packet but that many 0xFF in the packet's PES header
+    (`81 00 04 ff ff ff ff` and `81 00 02 ff ff` for units of 4036 and
+    4038 bytes; the first pack's header grows the same way). spumux stuffs
+    a gap of 6 bytes too, and writes a padding packet from 8 on; vtskit
+    keeps its padding packet for 6 and more, as before 0.7.2."""
+    out = []
     remaining = unit
     first = True
     while remaining:
         room = ps.SECTOR - 14 - 6 - (3 + 5 if first else 3) - 1   # pack, PES, header, sub id
         chunk, remaining = remaining[:room], remaining[room:]
-        header = bytes([0x81, 0x80, 0x05]) + _pts(pts) if first else bytes([0x81, 0x00, 0x00])
+        flags, fields = (0x80, _pts(pts)) if first else (0x00, b"")      # a PTS, or nothing
+        gap = room - len(chunk)
+        stuffing = gap if gap < 6 else 0
+        header = bytes([0x81, flags, len(fields) + stuffing]) + fields + b"\xff" * stuffing
         pes = b"\x00\x00\x01\xbd" + struct.pack(">H", len(header) + 1 + len(chunk)) + header \
             + bytes([sub]) + chunk
         scr += 1
-        pack = _pack_header(scr, nav) + pes
+        pack = _pack_header(scr, like) + pes
         pad = ps.SECTOR - len(pack)
         if pad:
             if pad < 6:
-                raise VtsError("no room for the padding packet")      # (cannot happen: room leaves 1)
+                raise VtsError("no room for the padding packet")      # (cannot happen: stuffed above)
             pack += b"\x00\x00\x01\xbe" + struct.pack(">H", pad - 6) + b"\xff" * (pad - 6)
-        out += pack
+        out.append(pack)
         first = False
-    out += data[(1 + after) * ps.SECTOR:]
-    return out
+    return out, scr
 
 
 def _pts(t):

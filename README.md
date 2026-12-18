@@ -165,7 +165,12 @@ oncemore writing its discs with vtskit.
 * `vtskit.subtitles` adds subtitles to a title's program stream, as spumux
   does: each cue a picture of up to four colours placed on the screen and
   shown for a while, as subpicture packs a little before their time A
-  cue may be forced (`Cue.forced`): shown even with subtitles off.
+  cue may be forced (`Cue.forced`): shown even with subtitles off. Until
+  0.7.2 a unit (a subtitle's, or a menu's overlay) whose last pack had 1
+  to 5 bytes left over, too few for a padding packet, could not be written
+  (units of 2014 to 2018 bytes, 4038 to 4042, and so on); those bytes now
+  go into the packet's header as stuffing, as spumux was observed to write
+  them, and every other unit is packed as before.
 * `vtskit.lang` compiles dvdauthor's command language (`jump title 2;`,
   `if (g5 != 0) { button = g5; }`, `call menu entry root;`) for the domain
   a text runs in, to the same commands dvdauthor writes for it: a tool

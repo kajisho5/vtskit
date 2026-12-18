@@ -1,6 +1,6 @@
 [package]
 name = "vtskit"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 rust-version = "1.82"
 description = "DVD-Video titlesets: program-stream reading, navigation packs and the titleset's IFO (a Rust port of the Python package, byte for byte)"
