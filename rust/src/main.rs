@@ -5,6 +5,8 @@
 //!   vtskit scan STREAM [--packs]
 //!   vtskit fill STREAM OUT [--lbn N] [--uops N] [--chapter SECONDS ...]
 //!   vtskit titleset SPEC.json FOLDER
+//!   vtskit subtitles SPEC.json OUT
+//!   vtskit spu SPEC.json OUT
 //!
 //! A VtsError or an OSError is printed as `vtskit: error: ...` (exit status
 //! 1); an exception Python would not catch, as a traceback's last line.
@@ -17,7 +19,10 @@ use vtskit::json::{self, Json};
 use vtskit::mapped;
 use vtskit::nav;
 use vtskit::ps;
-use vtskit::py::{self, Num};
+use vtskit::menu::{Button, Menu, TitleButtons};
+use vtskit::py::{self, Num, Val};
+use vtskit::spu::{self, Overlay};
+use vtskit::subtitles::{self, Cue};
 use vtskit::titleset::{self, Audio, Part, Subpicture, Title};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -123,7 +128,7 @@ fn fill(path: &str, out_path: &str, lbn: i64, uops: i64, chapters: &[f64]) -> Re
     bounds.push(vs.len());
     let cells: Vec<nav::CellRef> = bounds.windows(2).enumerate().map(|(c, w)| (1, c as i64 + 1, w[0], w[1] - 1)).collect();
     let none = Default::default();
-    nav::fill(&mut buf, &cells, lbn, uops, &st, None, &none, &Default::default())?;
+    nav::fill(&mut buf, &cells, lbn, uops, &st, None, &none, &Default::default(), None, None)?;
     std::fs::write(out_path, buf.base()).map_err(|e| os_error(&e, out_path))?;
     let mut out: Vec<String> = cells.iter().map(|(_, c, a, b)| format!("cell {c} {a} {b}")).collect();
     for v in &vs {
@@ -272,7 +277,134 @@ fn title_of(d: &Json) -> Result<Title> {
     t.next_pgc = get_int("next_pgc")?;
     t.prev_pgc = get_int("prev_pgc")?;
     t.up_pgc = get_int("up_pgc")?;
+    t.buttons = list(d.get("buttons"), "buttons")?.iter().map(title_buttons_of).collect::<Result<_>>()?;
     Ok(t)
+}
+
+fn key_error<T>(key: &str) -> Result<T> {
+    uncaught("KeyError", py::repr_str(key))
+}
+
+fn need<'a>(d: &'a Json, key: &str) -> Result<&'a Json> {
+    match d.get(key) {
+        Some(v) => Ok(v),
+        None => key_error(key),
+    }
+}
+
+fn val(v: &Json) -> Result<Val> {
+    Ok(match v {
+        Json::Null => Val::None,
+        Json::Bool(b) => Val::Bool(*b),
+        Json::Int(i) => Val::Int(*i),
+        Json::Float(x) => Val::Float(*x),
+        Json::Str(s) => Val::Str(s.clone()),
+        Json::Arr(a) => Val::List(a.iter().map(val).collect::<Result<_>>()?),
+        Json::Obj(_) => return type_error("a value"),
+    })
+}
+
+/// tuple(v) of a list
+fn vals(v: &Json, what: &str) -> Result<Vec<Val>> {
+    match v {
+        Json::Arr(a) => a.iter().map(val).collect(),
+        _ => type_error(what),
+    }
+}
+
+fn opt_vals(v: Option<&Json>, what: &str) -> Result<Option<Vec<Val>>> {
+    match v {
+        None | Some(Json::Null) => Ok(None),
+        Some(v) => Ok(Some(vals(v, what)?)),
+    }
+}
+
+fn ints(v: &Json, what: &str) -> Result<Vec<i64>> {
+    list(Some(v), what)?.iter().map(|x| int(x, what)).collect()
+}
+
+fn rect(v: &Json) -> Result<(i64, i64, i64, i64)> {
+    let r = ints(v, "a rectangle")?;
+    if r.len() != 4 {
+        return uncaught("ValueError", format!("wrong number of values to unpack (expected 4, got {})", r.len()));
+    }
+    Ok((r[0], r[1], r[2], r[3]))
+}
+
+fn overlay_of(v: Option<&Json>) -> Result<Option<Overlay>> {
+    let d = match v {
+        None | Some(Json::Null) => return Ok(None),
+        Some(d) => d,
+    };
+    let (w, h) = (int(need(d, "width")?, "width")?, int(need(d, "height")?, "height")?);
+    if d.get("rects").is_some() {
+        let rects = list(d.get("rects"), "rects")?.iter().map(rect).collect::<Result<Vec<_>>>()?;
+        let code = d.get("code").map_or(Ok(1), |c| int(c, "code"))?;
+        return Ok(Some(Overlay::from_rects(w, h, &rects, code)?));
+    }
+    Ok(Some(Overlay::new(w, h, fromhex(need(d, "pixels")?)?)?))
+}
+
+fn button_of(d: &Json) -> Result<Button> {
+    let get = |k: &str| d.get(k).map_or(Ok(0), |v| int(v, k));
+    Ok(Button {
+        rect: rect(need(d, "rect")?)?,
+        command: fromhex(need(d, "command")?)?,
+        up: get("up")?,
+        down: get("down")?,
+        left: get("left")?,
+        right: get("right")?,
+        auto: d.get("auto").is_some_and(|a| a.truthy()),
+    })
+}
+
+fn title_buttons_of(d: &Json) -> Result<TitleButtons> {
+    let get = |k: &str| d.get(k).map_or(Ok(0), |v| int(v, k));
+    Ok(TitleButtons {
+        start: num(need(d, "start")?, "start")?,
+        end: match d.get("end") {
+            None | Some(Json::Null) => None,
+            Some(e) => Some(num(e, "end")?),
+        },
+        buttons: list(d.get("buttons"), "buttons")?.iter().map(button_of).collect::<Result<_>>()?,
+        highlight: vals(need(d, "highlight")?, "highlight")?,
+        select: vals(need(d, "select")?, "select")?,
+        normal: opt_vals(d.get("normal"), "normal")?,
+        overlay: overlay_of(d.get("overlay"))?,
+        first_button: get("first_button")?,
+        button_offset: get("button_offset")?,
+    })
+}
+
+fn commands(v: Option<&Json>, what: &str) -> Result<Vec<Vec<u8>>> {
+    list(v, what)?.iter().map(fromhex).collect()
+}
+
+fn menu_of(d: &Json) -> Result<Menu> {
+    let mut m = Menu { stream: opt_str(d.get("stream"), "stream")?, ..Menu::default() };
+    m.buttons = list(d.get("buttons"), "buttons")?.iter().map(button_of).collect::<Result<_>>()?;
+    m.overlay = overlay_of(d.get("overlay"))?;
+    if let Some(h) = d.get("highlight") {
+        m.highlight = vals(h, "highlight")?;
+    }
+    if let Some(h) = d.get("select") {
+        m.select = vals(h, "select")?;
+    }
+    m.normal = opt_vals(d.get("normal"), "normal")?;
+    if let Some(c) = d.get("cells") {
+        m.cells = list(Some(c), "cells")?.iter().map(|x| num(x, "a cell")).collect::<Result<_>>()?;
+    }
+    m.pre = commands(d.get("pre"), "pre")?;
+    m.post = commands(d.get("post"), "post")?;
+    m.entry = opt_str(d.get("entry"), "entry")?;
+    let get = |k: &str| d.get(k).map_or(Ok(0), |v| int(v, k));
+    m.first_button = get("first_button")?;
+    m.button_offset = get("button_offset")?;
+    m.uops = get("uops")?;
+    m.still = d.get("still").map_or(Ok(Val::None), val)?;
+    m.up = d.get("up").map_or(Ok(Val::Int(0)), val)?;
+    m.letterbox_buttons = d.get("letterbox_buttons").map_or(Ok(Val::Bool(true)), val)?;
+    Ok(m)
 }
 
 fn write_titleset(spec_path: &str, folder: &str) -> Result<String> {
@@ -287,9 +419,15 @@ fn write_titleset(spec_path: &str, folder: &str) -> Result<String> {
         Some(Json::Arr(a)) if a.len() >= 2 => (a[0].truthy(), a[1].truthy()),
         Some(_) => return type_error("captions"),
     };
-    let ts = titleset::write(folder, vts, &titles, flag("pan_scan"), flag("letterbox"), captions)?;
+    let menus = list(spec.get("menus"), "menus")?.iter().map(menu_of).collect::<Result<Vec<_>>>()?;
+    let language = match spec.get("language") {
+        None => Some("en".to_string()),
+        v => opt_str(v, "language")?,
+    };
+    let ts = titleset::write(folder, vts, &titles, &menus, &language, flag("pan_scan"), flag("letterbox"), captions)?;
     let mut out = vec![
         format!("titleset {} ifo {} vob {} sectors {}", ts.vts, ts.ifo_sectors, ts.vob_sectors, ts.sectors()),
+        format!("menus {} menu_sectors {}", ts.menus, ts.menu_sectors),
         format!("files {}", ts.files.join(" ")),
     ];
     for w in &ts.titles {
@@ -301,18 +439,122 @@ fn write_titleset(spec_path: &str, folder: &str) -> Result<String> {
     Ok(out.join("\n"))
 }
 
+fn read_spec(path: &str) -> Result<Json> {
+    let text = String::from_utf8(mapped::read(path)?)
+        .or_else(|_| uncaught("UnicodeDecodeError", "'utf-8' codec can't decode the file"))?;
+    json::parse(&text)
+}
+
+fn cue_of(d: &Json) -> Result<Cue> {
+    if let Some(b) = d.get("buttons") {
+        let tb = title_buttons_of(b)?;
+        let length = match d.get("length") {
+            None | Some(Json::Null) => None,
+            Some(l) => Some(num(l, "length")?),
+        };
+        return tb.cue(int(need(d, "width")?, "width")?, int(need(d, "height")?, "height")?, length);
+    }
+    let start = num(need(d, "start")?, "start")?;
+    let end = num(need(d, "end")?, "end")?;
+    let picture = overlay_of(Some(need(d, "picture")?))?.unwrap();
+    let get = |k: &str| d.get(k).map_or(Ok(0), |v| int(v, k));
+    let mut cue = Cue::new(start, end, picture, get("x")?, get("y")?);
+    if let Some(c) = d.get("colours") {
+        cue.colours = ints(c, "colours")?;
+    }
+    if let Some(c) = d.get("contrasts") {
+        cue.contrasts = ints(c, "contrasts")?;
+    }
+    cue.forced = d.get("forced").is_some_and(|f| f.truthy());
+    Ok(cue)
+}
+
+fn write_subtitles(spec_path: &str, out_path: &str) -> Result<String> {
+    let spec = read_spec(spec_path)?;
+    let streams = int_keyed(spec.get("streams"), "streams", |v| {
+        list(Some(v), "cues")?.iter().map(cue_of).collect::<Result<Vec<_>>>()
+    })?;
+    let Json::Str(stream) = need(&spec, "stream")? else { return type_error("stream") };
+    let data = mapped::read(stream)?;
+    let lead = spec.get("lead").map_or(Ok(Num::Float(subtitles::LEAD)), |l| num(l, "lead"))?;
+    if spec.get("memory").is_some_and(|m| m.truthy()) {
+        let mut out = subtitles::Out::Mem(Vec::new());
+        subtitles::mux(&data, &streams, lead, &mut out)?;
+        let subtitles::Out::Mem(bytes) = out else { unreachable!() };
+        std::fs::write(out_path, bytes).map_err(|e| os_error(&e, out_path))?;
+    } else {
+        let f = std::fs::File::create(out_path).map_err(|e| os_error(&e, out_path))?;
+        let mut w = std::io::BufWriter::new(f);
+        let result = subtitles::mux(&data, &streams, lead, &mut subtitles::Out::File(&mut w, out_path));
+        w.flush().map_err(|e| os_error(&e, out_path))?;
+        result?;
+    }
+    let size = std::fs::metadata(out_path).map_err(|e| os_error(&e, out_path))?.len() as usize;
+    Ok(format!("packs {} added {}", size / ps::SECTOR, size / ps::SECTOR - data.len() / ps::SECTOR))
+}
+
+fn write_spu(spec_path: &str, out_path: &str) -> Result<String> {
+    let spec = read_spec(spec_path)?;
+    let unit = if let Some(raw) = spec.get("raw") {
+        (0..int(raw, "raw")?).map(|i| ((7 * i + 3) % 256) as u8).collect::<Vec<u8>>()
+    } else {
+        let picture = overlay_of(Some(need(&spec, "picture")?))?.unwrap();
+        let forced = spec.get("forced").is_none_or(|f| f.truthy());
+        let colours = spec.get("colours").map_or(Ok(vec![0; 4]), |c| ints(c, "colours"))?;
+        let contrasts = spec.get("contrasts").map_or(Ok(vec![0; 4]), |c| ints(c, "contrasts"))?;
+        let at = match spec.get("at") {
+            None | Some(Json::Null) => None,
+            Some(a) => {
+                let a = ints(a, "at")?;
+                Some((a[0], a[1]))
+            }
+        };
+        let stop = match spec.get("stop") {
+            None | Some(Json::Null) => None,
+            Some(s) => Some(num(s, "stop")?),
+        };
+        spu::encode(&picture, forced, &colours, &contrasts, at, stop)?
+    };
+    std::fs::write(out_path, &unit).map_err(|e| os_error(&e, out_path))?;
+    let mut out = vec![format!("unit {}", unit.len())];
+    if let Some(p) = spec.get("packs") {
+        let get = |k: &str, d: i64| p.get(k).map_or(Ok(d), |v| int(v, k));
+        let like = match p.get("like") {
+            Some(l) => fromhex(l)?,
+            None => vec![0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 1, 0x89, 0xc3, 0xf8],
+        };
+        let (packs, scr) = spu::packs(&unit, get("pts", 90000)?, get("sub", 0x20)? as u8, get("scr", 0)?, &like)?;
+        let path = format!("{out_path}.packs");
+        std::fs::write(&path, packs.concat()).map_err(|e| os_error(&e, &path))?;
+        out.push(format!("packs {} scr {scr}", packs.len()));
+    }
+    if spec.get("decode").is_some_and(|d| d.truthy()) {
+        let ((x0, x1, y0, y1), pixels, cmds) = spu::decode(&unit)?;
+        let sum: i64 = pixels.values().map(|&c| c as i64).sum();
+        let hex: String = cmds.iter().map(|b| format!("{b:02x}")).collect();
+        out.push(format!("area ({x0}, {x1}, {y0}, {y1}) pixels {} sum {sum} commands {hex}", pixels.len()));
+        let first: Vec<String> = pixels.iter().take(8).map(|((x, y), c)| format!("{x},{y}={c}")).collect();
+        out.push(format!("first {}", first.join(" ")));
+    }
+    Ok(out.join("\n"))
+}
+
 // -- the command line -----------------------------------------------------------------------
 
-const USAGES: [(&str, &str); 3] = [
+const USAGES: [(&str, &str); 5] = [
     ("scan", "scan [-h] [--packs] stream"),
     ("fill", "fill [-h] [--lbn LBN] [--uops UOPS] [--chapter CHAPTER] stream out"),
     ("titleset", "titleset [-h] spec folder"),
+    ("subtitles", "subtitles [-h] spec out"),
+    ("spu", "spu [-h] spec out"),
 ];
 
 enum Parsed {
     Scan { stream: String, packs: bool },
     Fill { stream: String, out: String, lbn: i64, uops: i64, chapters: Vec<f64> },
     Titleset { spec: String, folder: String },
+    Subtitles { spec: String, out: String },
+    Spu { spec: String, out: String },
 }
 
 fn parse_args(args: &[String]) -> std::result::Result<Parsed, String> {
@@ -367,7 +609,7 @@ fn parse_args(args: &[String]) -> std::result::Result<Parsed, String> {
     }
     let want = match command {
         "scan" => 1,
-        "titleset" | "fill" => 2,
+        "titleset" | "fill" | "subtitles" | "spu" => 2,
         _ => unreachable!(),
     };
     if positional.len() < want {
@@ -380,13 +622,15 @@ fn parse_args(args: &[String]) -> std::result::Result<Parsed, String> {
     Ok(match command {
         "scan" => Parsed::Scan { stream: p.next().unwrap(), packs },
         "fill" => Parsed::Fill { stream: p.next().unwrap(), out: p.next().unwrap(), lbn, uops, chapters },
+        "subtitles" => Parsed::Subtitles { spec: p.next().unwrap(), out: p.next().unwrap() },
+        "spu" => Parsed::Spu { spec: p.next().unwrap(), out: p.next().unwrap() },
         _ => Parsed::Titleset { spec: p.next().unwrap(), folder: p.next().unwrap() },
     })
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || !["scan", "fill", "titleset"].contains(&args[0].as_str()) {
+    if args.is_empty() || !USAGES.iter().any(|u| u.0 == args[0]) {
         return vtskit_main(&args);
     }
     if args[1..].iter().any(|a| a == "-h" || a == "--help") {
@@ -405,6 +649,8 @@ fn main() -> ExitCode {
         Parsed::Scan { stream, packs } => scan(&stream, packs),
         Parsed::Fill { stream, out, lbn, uops, chapters } => fill(&stream, &out, lbn, uops, &chapters),
         Parsed::Titleset { spec, folder } => write_titleset(&spec, &folder),
+        Parsed::Subtitles { spec, out } => write_subtitles(&spec, &out),
+        Parsed::Spu { spec, out } => write_spu(&spec, &out),
     };
     match result {
         Ok(text) => {

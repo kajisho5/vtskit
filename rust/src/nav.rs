@@ -11,8 +11,8 @@
 //! open, the choice is the one dvdauthor makes, found by comparing its
 //! output bytes (the Python package's tests/test_nav.py).
 //!
-//! Not ported yet: a menu's or a title's highlight information (buttons),
-//! which the Python `fill` also writes.
+//! A menu's or a title's buttons are written as given (the highlight
+//! information, vtskit.menu makes it).
 
 use std::collections::HashMap;
 
@@ -23,6 +23,8 @@ use crate::py;
 
 pub const PCI: usize = 0x2D;
 pub const DSI: usize = 0x407;
+/// the highlight information in the PCI data, to 0x316
+pub const HLI: usize = 0x60;
 
 /// the search spans of VOBU_SRI, in half seconds, nearest first
 const SPANS_ASCENDING: [i64; 19] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 20, 60, 120, 240];
@@ -240,10 +242,14 @@ pub type Ilvu = (i64, i64, i64, i64, [(i64, i64); 9]);
 /// titleset's VOBs, when the VOB lies whole there; `layout`: the sector of
 /// each VOBU on the disc instead, when the VOB is interleaved with others.
 /// `ilvu`: {VOBU index: SML_PBI and SML_AGLI}; `nsml`: {VOBU index:
-/// [angle's VOBU] * 9}, the PCI's NSML_AGLI. Returns the VOBUs.
+/// [angle's VOBU] * 9}, the PCI's NSML_AGLI. `hli`: (vob id, the highlight
+/// information of its menu, 0x2B6 bytes), written into every navigation
+/// pack of that VOB; `highlights`: {VOBU index: highlight information},
+/// buttons in some VOBUs only (a title's). Returns the VOBUs.
 #[allow(clippy::too_many_arguments)]
 pub fn fill(data: &mut Buffer, cells: &[CellRef], lbn: i64, uops: i64, stream: &Stream, layout: Option<&[i64]>,
-            ilvu: &HashMap<usize, Ilvu>, nsml: &HashMap<usize, [i64; 9]>) -> Result<Vec<Vobu>> {
+            ilvu: &HashMap<usize, Ilvu>, nsml: &HashMap<usize, [i64; 9]>, hli: Option<(i64, &[u8])>,
+            highlights: Option<&HashMap<usize, Vec<u8>>>) -> Result<Vec<Vobu>> {
     let vs = vobus(stream)?;
     let pos: Vec<i64> = match layout {
         Some(l) => l.to_vec(),
@@ -297,6 +303,20 @@ pub fn fill(data: &mut Buffer, cells: &[CellRef], lbn: i64, uops: i64, stream: &
             for (k, x) in agl.iter().enumerate() {
                 py::put_u32(&mut pci, 0x3C + 4 * k, *x)?;
             }
+        }
+        let mut h: Option<&[u8]> = highlights.and_then(|m| m.get(&i)).map(|v| &v[..]);
+        if h.is_none() {
+            if let Some((vid, bytes)) = hli {
+                if vid == vob_id {
+                    h = Some(bytes);
+                }
+            }
+        }
+        if let Some(h) = h {
+            if h.len() != 0x316 - HLI {
+                return vts("the highlight information is 0x2B6 bytes");
+            }
+            pci[HLI..0x316].copy_from_slice(h);
         }
         let mut dsi = vec![0u8; 0x3FA - 1];
         // (fewer than three reference pictures: the last one's end again, as

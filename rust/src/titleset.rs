@@ -12,9 +12,12 @@
 //! Python module's docstring lists them; titles of several parts and angle
 //! blocks (interleaved units, SML_AGLI or NSML_AGLI) are laid out as there.
 //!
-//! Not ported yet: menus (vtskit.menu, the menu VOB and the IFO's menu
-//! tables) and a title's buttons (vtskit.menu.TitleButtons); a titleset is
-//! written here without them.
+//! With menus (vtskit.menu), the titleset also holds VTS_nn_0.VOB (every
+//! menu's VOB with its subpicture overlay and highlight information), and
+//! the IFO its VTSM_PGCI_UT, VTSM_C_ADT and VTSM_VOBU_ADMAP and the menus'
+//! attributes; `menu_domain` makes them, for the VMG's menus too. A title's
+//! buttons (vtskit.menu.TitleButtons) are written into the navigation packs
+//! of the VOBUs that play while they show.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -22,10 +25,12 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::errors::{os_error, uncaught, vts, Error, Result};
-use crate::mapped::Buffer;
+use crate::mapped::{self, Buffer};
+use crate::menu::{self as menus_, Menu, TitleButtons};
 use crate::nav::{self, CellRef, Ilvu, Vobu};
 use crate::ps::{self, Stream, SECTOR};
 use crate::py::{self, Num};
+use crate::spu;
 
 pub const VOB_FILE_SECTORS: i64 = 524272; // one VOB file is under 1 GiB (Inside DVD-Video)
 pub const EXIT: [u8; 8] = [0x30, 0x01, 0, 0, 0, 0, 0, 0]; // the VM command Exit (dvdinfo vmi.html)
@@ -86,6 +91,8 @@ pub struct Title {
     pub next_pgc: i64,
     pub prev_pgc: i64,
     pub up_pgc: i64,
+    /// buttons over stretches of the title
+    pub buttons: Vec<TitleButtons>,
 }
 
 impl Default for Title {
@@ -105,6 +112,7 @@ impl Default for Title {
             next_pgc: 0,
             prev_pgc: 0,
             up_pgc: 0,
+            buttons: vec![],
         }
     }
 }
@@ -170,13 +178,21 @@ pub struct WrittenTitle {
     pub timeline: Vec<(i64, i64, i64)>,
     pub end: i64,
     pub vobu_sectors: Vec<i64>,
+    /// the streams read, one a part and angle (a menu: its one VOB; a menu
+    /// of commands alone: none)
     pub parts: Vec<Vec<Loaded>>,
+    pub uops: i64,
 }
 
 impl WrittenTitle {
     /// The first VOB's stream (its attributes).
     pub fn stream(&self) -> &Stream {
         &self.parts[0][0].stream
+    }
+
+    /// The first VOB's stream, None for a menu of commands alone.
+    pub fn stream_opt(&self) -> Option<&Stream> {
+        self.parts.first().map(|p| &p[0].stream)
     }
 }
 
@@ -187,6 +203,8 @@ pub struct Titleset {
     pub vob_sectors: i64,
     pub files: Vec<String>,
     pub menu_sectors: i64,
+    /// program chains in its menu domain (0: none)
+    pub menus: usize,
     pub titles: Vec<WrittenTitle>,
     /// the VTS_MAT from 0x100 on, as VTS_ATRT copies it
     pub attributes: Vec<u8>,
@@ -399,15 +417,30 @@ fn still(seconds: Option<Num>) -> Result<i64> {
     }
 }
 
-/// One program chain of a title: `commands` = (pre, post, {chapter:
-/// command}); `stills` {chapter: seconds or None} holds the picture at the
-/// chapter's last cell's end. `video`: the titleset's video attribute
-/// bytes, for the subpicture streams of a 16:9 picture. `links`: the next,
-/// previous and group program chain numbers (0: none).
-#[allow(clippy::too_many_arguments)]
-fn pgc(pre: &[Vec<u8>], post: &[Vec<u8>], cell_commands: &[(i64, Vec<u8>)], written: &WrittenTitle, frame: f64,
-       subs: &[u8], colours: &[(i64, i64, i64)], stills: &[(i64, Option<Num>)], uops: i64, video: [u8; 2],
-       links: (i64, i64, i64)) -> Result<Vec<u8>> {
+/// What a program chain is made of besides its cells: its commands
+/// (pre, post, {chapter: command}), colours, stills (chapter: seconds or
+/// None, the picture held at the chapter's last cell's end), user
+/// operations, the next, previous and group program chain numbers (0:
+/// none), whether it is a title's, a menu's still time (the last cell's
+/// still byte alone, its category kept, as dvdauthor writes `<vob
+/// pause>`) and the stream (0-31) a 16:9 menu's letterboxed picture shows.
+pub struct PgcSpec<'a> {
+    pub pre: &'a [Vec<u8>],
+    pub post: &'a [Vec<u8>],
+    pub cell_commands: &'a [(i64, Vec<u8>)],
+    pub palette: &'a [(i64, i64, i64)],
+    pub stills: &'a [(i64, Option<Num>)],
+    pub uops: i64,
+    pub links: (i64, i64, i64),
+    pub title: bool,
+    pub last_still: i64,
+    pub letterbox_sub: Option<i64>,
+}
+
+/// One program chain. `video`: the domain's video attribute bytes, for the
+/// subpicture streams of a 16:9 picture.
+fn pgc(spec: &PgcSpec, written: &WrittenTitle, frame: f64, subs: &[u8], video: [u8; 2]) -> Result<Vec<u8>> {
+    let (pre, post, cell_commands, stills, uops) = (spec.pre, spec.post, spec.cell_commands, spec.stills, spec.uops);
     let cells = &written.cells;
     let programs: Vec<i64> = if written.programs.is_empty() { vec![1] } else { written.programs.clone() };
     for (n, _) in stills {
@@ -432,7 +465,7 @@ fn pgc(pre: &[Vec<u8>], post: &[Vec<u8>], cell_commands: &[(i64, Vec<u8>)], writ
         }
         // (a title may jump within its titleset, call a menu or the first
         // play chain, or exit; JumpTT and JumpSS belong to menus)
-        if c[0] == 0x30 && [2, 6].contains(&(c[1] & 0x0F)) {
+        if spec.title && c[0] == 0x30 && [2, 6].contains(&(c[1] & 0x0F)) {
             return vts("a title cannot JumpTT or JumpSS: call a menu or the first-play chain");
         }
     }
@@ -446,27 +479,30 @@ fn pgc(pre: &[Vec<u8>], post: &[Vec<u8>], cell_commands: &[(i64, Vec<u8>)], writ
     head[4..8].copy_from_slice(&nav::elapsed(playing, frame)?);
     py::put_u32(&mut head, 8, uops)?;
     // streams: available, numbered as the VOB numbers them
-    for (n, (key, _)) in written.stream().audio.iter().enumerate() {
-        let number = if key.0 == 0xBD { key.1.unwrap() & 7 } else { key.0 & 7 };
-        py::put_u16(&mut head, 0x0C + 2 * n, 0x8000 | (number as i64) << 8)?;
+    if let Some(stream) = written.stream_opt() {
+        for (n, (key, _)) in stream.audio.iter().enumerate() {
+            let number = if key.0 == 0xBD { key.1.unwrap() & 7 } else { key.0 & 7 };
+            py::put_u16(&mut head, 0x0C + 2 * n, 0x8000 | (number as i64) << 8)?;
+        }
+        // a subpicture stream's entry names the stream for a 4:3 picture
+        // and, for a 16:9 one, the streams for a wide, a letterboxed and a
+        // pan-scanned display (see the Python function)
+        let wide = video[0] & 0x0C == 0x0C;
+        for (n, &sub) in subs.iter().enumerate() {
+            let k = sub as i64 - 0x20;
+            let entry = if wide {
+                let lb = spec.letterbox_sub.unwrap_or(k);
+                0x80 << 24 | k << 16 | (if video[0] & 0x01 != 0 { 0 } else { lb }) << 8 | (if video[0] & 0x02 != 0 { 0 } else { k })
+            } else {
+                (0x80 | k) << 24
+            };
+            py::put_u32(&mut head, 0x1C + 4 * n, entry)?;
+        }
     }
-    // a subpicture stream's entry names the stream for a 4:3 picture and,
-    // for a 16:9 one, the streams for a wide, a letterboxed and a
-    // pan-scanned display (see the Python function)
-    let wide = video[0] & 0x0C == 0x0C;
-    for (n, &sub) in subs.iter().enumerate() {
-        let k = (sub - 0x20) as i64;
-        let entry = if wide {
-            0x80 << 24 | k << 16 | (if video[0] & 0x01 != 0 { 0 } else { k }) << 8 | (if video[0] & 0x02 != 0 { 0 } else { k })
-        } else {
-            (0x80 | k) << 24
-        };
-        py::put_u32(&mut head, 0x1C + 4 * n, entry)?;
-    }
-    py::put_u16(&mut head, 0x9C, links.0)?;
-    py::put_u16(&mut head, 0x9E, links.1)?;
-    py::put_u16(&mut head, 0xA0, links.2)?;
-    head[0xA4..0xE4].copy_from_slice(&palette(colours)?);
+    py::put_u16(&mut head, 0x9C, spec.links.0)?;
+    py::put_u16(&mut head, 0x9E, spec.links.1)?;
+    py::put_u16(&mut head, 0xA0, spec.links.2)?;
+    head[0xA4..0xE4].copy_from_slice(&palette(spec.palette)?);
     let mut table = Vec::new();
     table.extend_from_slice(&py::u16_be(pre.len() as i64)?);
     table.extend_from_slice(&py::u16_be(post.len() as i64)?);
@@ -485,15 +521,22 @@ fn pgc(pre: &[Vec<u8>], post: &[Vec<u8>], cell_commands: &[(i64, Vec<u8>)], writ
     }
     let stills_of: HashMap<i64, Option<Num>> = stills.iter().cloned().collect();
     let mut playback = Vec::new();
-    for c in cells {
+    for (ci, c) in cells.iter().enumerate() {
         let ends = c.last_of_program; // the chapter's last cell(s)
         let still = if ends && stills_of.contains_key(&c.program) { still(stills_of[&c.program])? } else { 0 };
-        let category = if still != 0 { c.category() & !0x08 } else { c.category() }; // (a stop is not seamless)
-        let command = if ends { command_of.get(&c.program).copied().unwrap_or(0) } else { 0 };
-        playback.push(py::byte(category)?);
-        playback.push(0);
-        playback.push(py::byte(still)?);
-        playback.push(py::byte(command)?);
+        if spec.last_still != 0 && ci + 1 == cells.len() {
+            playback.push(py::byte(c.category())?);
+            playback.push(0);
+            playback.push(py::byte(spec.last_still)?);
+            playback.push(0);
+        } else {
+            let category = if still != 0 { c.category() & !0x08 } else { c.category() }; // (a stop is not seamless)
+            let command = if ends { command_of.get(&c.program).copied().unwrap_or(0) } else { 0 };
+            playback.push(py::byte(category)?);
+            playback.push(0);
+            playback.push(py::byte(still)?);
+            playback.push(py::byte(command)?);
+        }
         playback.extend_from_slice(&nav::elapsed(c.e_ptm - c.s_ptm, frame)?);
         for x in [c.first_sector, c.first_ilvu_end, c.last_vobu_sector, c.last_sector] {
             playback.extend_from_slice(&py::u32_be(x)?);
@@ -523,6 +566,20 @@ fn pgc(pre: &[Vec<u8>], post: &[Vec<u8>], cell_commands: &[(i64, Vec<u8>)], writ
     out.extend(program_map);
     out.extend(playback);
     out.extend(position);
+    Ok(out)
+}
+
+/// A program chain of commands alone (no cells): dvdauthor's chapter menu
+/// that links to the root.
+fn empty_pgc(commands: &[[u8; 8]]) -> Result<Vec<u8>> {
+    let mut out = vec![0u8; 0xEC];
+    py::put_u16(&mut out, 0xE4, 0xEC)?;
+    out.extend_from_slice(&py::u16_be(commands.len() as i64)?);
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&py::u16_be(8 + 8 * commands.len() as i64 - 1)?);
+    for c in commands {
+        out.extend_from_slice(c);
+    }
     Ok(out)
 }
 
@@ -901,6 +958,7 @@ fn lay_title(number: i64, title: &Title, offset: i64, mut vob_id: i64) -> Result
         }
         vob_id += n_angles as i64;
     }
+    let highlights = title_buttons(number, title, &loaded, &part_start)?;
     // fill every VOB now that every sector, and every flag of the VOBUs
     // before an angle block, is known
     let mut chunks = Vec::new();
@@ -909,7 +967,8 @@ fn lay_title(number: i64, title: &Title, offset: i64, mut vob_id: i64) -> Result
             .map(|c| (vid, c.cell_id, c.first_vobu, c.last_vobu)).collect();
         let lay = &layouts[&(k, a)];
         let part = &mut loaded[k][a];
-        nav::fill(&mut part.buf, &vob_cells, 0, 0, &part.stream, Some(lay), &ilvu_info[&(k, a)], &nsml_info[&(k, a)])?;
+        nav::fill(&mut part.buf, &vob_cells, 0, 0, &part.stream, Some(lay), &ilvu_info[&(k, a)], &nsml_info[&(k, a)], None,
+                  highlights.get(&(k, a)))?;
         if loaded[k].len() == 1 {
             chunks.push((lay[0], (k, a), 0, loaded[k][a].buf.len()));
         } else {
@@ -941,27 +1000,212 @@ fn lay_title(number: i64, title: &Title, offset: i64, mut vob_id: i64) -> Result
         end,
         vobu_sectors,
         parts: loaded,
+        uops: 0,
     };
     Ok((w, sector, vob_id))
 }
 
-type Attributes = ([u8; 2], usize, Vec<u8>, usize, Vec<u8>);
+/// int(round(x * 90000)) of an int or a float
+fn ticks(x: Num) -> i64 {
+    match x {
+        Num::Int(i) => i * 90000,
+        Num::Float(f) => py::round(f * 90000.0),
+    }
+}
+
+/// A title's pre commands: with buttons, first the first button
+/// highlighted (SetHL_BTNN 1), as dvdauthor writes it for a title with
+/// buttons.
+fn title_pre(title: &Title) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if !title.buttons.is_empty() {
+        out.push(vec![0x56, 0, 0, 0, 0x04, 0, 0, 0]);
+    }
+    out.extend(title.pre.iter().cloned());
+    out
+}
+
+type Highlights = HashMap<(usize, usize), HashMap<usize, Vec<u8>>>;
+
+/// The HLI of the title's buttons: {(part, angle): {VOBU: HLI}}, in the
+/// VOBUs that play during each stretch (every angle's), shown from the
+/// stretch's start to its end in the VOB's time; where two stretches meet
+/// inside a VOBU, it carries the one that covers more of it.
+fn title_buttons(number: i64, title: &Title, loaded: &[Vec<Loaded>], part_start: &[i64]) -> Result<Highlights> {
+    if title.buttons.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let Some((width, height, _, _)) = loaded[0][0].stream.sequence else {
+        return uncaught("TypeError", "'NoneType' object is not subscriptable");
+    };
+    let mut stretches: Vec<(i64, Option<i64>, &TitleButtons, String)> = Vec::new();
+    for (n, tb) in title.buttons.iter().enumerate() {
+        let what = format!("title {number}, buttons {}", n + 1);
+        menus_::check_title_buttons(tb, width as i64, height as i64, &what)?;
+        stretches.push((ticks(tb.start), tb.end.map(ticks), tb, what));
+    }
+    stretches.sort_by_key(|x| x.0);
+    for w in stretches.windows(2) {
+        if w[0].1.is_none_or(|e1| e1 > w[1].0) {
+            return vts(format!("{} and {} overlap in time", w[0].3, w[1].3));
+        }
+    }
+    let mut out: Highlights = HashMap::new();
+    let (mut touched, mut used) = (vec![false; stretches.len()], vec![false; stretches.len()]);
+    for (k, part) in loaded.iter().enumerate() {
+        for (a, angle) in part.iter().enumerate() {
+            let vs = &angle.vs;
+            let (base, vob_end) = (vs[0].s_ptm, vs.last().unwrap().e_ptm);
+            let mut table = HashMap::new();
+            for (i, v) in vs.iter().enumerate() {
+                let t0 = part_start[k] + v.s_ptm - base;
+                let t1 = part_start[k] + v.e_ptm - base;
+                // (two stretches in a VOBU: the one covering more of it, the
+                // later on a tie; a VOBU carries one set of buttons)
+                let mut best: Option<(i64, usize)> = None;
+                for (n, (s, e, _, _)) in stretches.iter().enumerate() {
+                    let cover = t1.min(e.unwrap_or(t1)) - t0.max(*s);
+                    if cover > 0 {
+                        touched[n] = true;
+                        if best.is_none_or(|b| cover >= b.0) {
+                            best = Some((cover, n));
+                        }
+                    }
+                }
+                let Some((_, n)) = best else { continue };
+                let (s, e, tb, _) = &stretches[n];
+                let he = match e {
+                    None => 0xFFFF_FFFF,
+                    Some(e) => (base + e - part_start[k]).min(vob_end),
+                };
+                table.insert(i, tb.hli(base + (s - part_start[k]).max(0), he)?);
+                used[n] = true;
+            }
+            out.insert((k, a), table);
+        }
+    }
+    for (n, (_, _, _, what)) in stretches.iter().enumerate() {
+        if !touched[n] {
+            return vts(format!("{what} start after the title ends"));
+        }
+        if !used[n] {
+            return vts(format!("{what} are shown for less of each VOBU they fall in than the buttons \
+                                beside them: a VOBU carries one set of buttons"));
+        }
+    }
+    Ok(out)
+}
+
+/// What a menu's stream gets before its navigation packs are filled: a
+/// subpicture unit after the first navigation pack, or a 16:9 menu's
+/// (wide, letterboxed) pair.
+enum Extra {
+    Nothing,
+    One(Vec<u8>),
+    Two(Vec<u8>, Vec<u8>),
+}
+
+/// Read a menu's stream, place its cells and fill its navigation packs.
+fn prepare(number: i64, vob_id: i64, path: &str, cell_times: &[Num], offset: i64, extra: Extra, hli: Option<Vec<u8>>)
+    -> Result<WrittenTitle> {
+    let mut vob = ps::drop_padding(&mapped::read(path)?);
+    if !matches!(extra, Extra::Nothing) {
+        let stream = ps::scan(&vob)?;
+        let pts = nav::vobus(&stream)?[0].s_ptm;
+        match extra {
+            Extra::Two(wide, letterboxed) => {
+                // (wide, letterboxed): 0x20 after the nav pack, then 0x21
+                let before = vob.len();
+                vob = spu::insert(&vob, &wide, pts, 0x20, 0)?;
+                let after = (vob.len() - before) / SECTOR;
+                vob = spu::insert(&vob, &letterboxed, pts, 0x21, after)?;
+            }
+            Extra::One(unit) => vob = spu::insert(&vob, &unit, pts, 0x20, 0)?,
+            Extra::Nothing => {}
+        }
+    }
+    let stream = ps::scan(&vob)?;
+    let vs = nav::vobus(&stream)?;
+    let starts = cell_starts(&vs, stream.frame.unwrap_or(f64::NAN), cell_times)?;
+    let mut bounds = starts.clone();
+    bounds.push(vs.len());
+    let mut cells = Vec::new();
+    for (c, w) in bounds.windows(2).enumerate() {
+        let c = c + 1;
+        let (a, b) = (w[0], w[1]);
+        let end = if b < vs.len() { vs[b].s_ptm } else { stream.end_required()? }; // (the sound may outlast the picture)
+        cells.push(Cell {
+            number: c as i64,
+            vob_id,
+            cell_id: c as i64,
+            first_vobu: a,
+            last_vobu: b - 1,
+            first_sector: offset + vs[a].start as i64,
+            first_ilvu_end: 0,
+            last_vobu_sector: offset + vs[b - 1].start as i64,
+            last_sector: offset + vs[b - 1].end as i64,
+            s_ptm: vs[a].s_ptm,
+            e_ptm: end,
+            program: 1,
+            angle: 0,
+            angles: 0,
+            stc_discontinuity: c == 1,
+            seamless: c > 1,
+            interleaved: false,
+            seamless_angle: false,
+            last_of_program: c == starts.len(),
+            segment: (0, 1),
+        });
+    }
+    let refs: Vec<CellRef> = cells.iter().map(|c| (vob_id, c.cell_id, c.first_vobu, c.last_vobu)).collect();
+    let mut buf = Buffer::Mem(vob);
+    let none = HashMap::new();
+    nav::fill(&mut buf, &refs, offset, 0, &stream, None, &none, &HashMap::new(),
+              hli.as_deref().map(|h| (vob_id, h)), None)?;
+    let s0 = vs[0].s_ptm;
+    let mut timeline = Vec::new();
+    for c in &cells {
+        for v in &vs[c.first_vobu..=c.last_vobu] {
+            timeline.push((v.s_ptm - s0, offset + v.start as i64, c.number));
+        }
+    }
+    let end = vs.last().unwrap().e_ptm - s0;
+    let vobu_sectors = vs.iter().map(|v| offset + v.start as i64).collect();
+    Ok(WrittenTitle {
+        number,
+        vob_id,
+        sectors: stream.sectors as i64,
+        first_sector: offset,
+        cells,
+        programs: vec![1],
+        angles: 1,
+        chunks: vec![],
+        timeline,
+        end,
+        vobu_sectors,
+        parts: vec![vec![Loaded { stream, vs, buf }]],
+        uops: 0,
+    })
+}
+
+type Attributes = ([u8; 2], usize, Vec<u8>, usize, Vec<u8>, Vec<u8>);
 
 /// (video attr, audio count, audio attrs, subpicture count, subpicture
-/// attrs) of the VOBs: the picture the same in every one, the sound and
-/// subpicture streams those of the VOB with the most, of which every other
-/// VOB has the first ones.
-fn attributes(written: &[WrittenTitle], titles: &[Title], pan_scan: bool, letterbox: bool, captions: (bool, bool))
-    -> Result<Attributes> {
+/// attrs, sub-streams) of the VOBs: the picture the same in every one, the
+/// sound and subpicture streams those of the VOB with the most, of which
+/// every other VOB has the first ones.
+#[allow(clippy::too_many_arguments)]
+fn attributes(written: &[&WrittenTitle], audio: &[&[Audio]], subpictures: &[&[Subpicture]], pan_scan: bool,
+              letterbox: bool, what: &str, captions: (bool, bool)) -> Result<Attributes> {
     let first = written[0].stream();
     let video = video_attributes(first, pan_scan, letterbox, captions)?;
     let mut audios = Vec::new();
-    for (w, t) in written.iter().zip(titles) {
-        audios.push(audio_attributes(w.stream(), &t.audio)?);
+    for (w, a) in written.iter().zip(audio) {
+        audios.push(audio_attributes(w.stream(), a)?);
     }
     let mut sps = Vec::new();
-    for (w, t) in written.iter().zip(titles) {
-        sps.push(subpicture_attributes(w.stream(), &t.subpictures)?);
+    for (w, sp) in written.iter().zip(subpictures) {
+        sps.push(subpicture_attributes(w.stream(), sp)?);
     }
     // (max(): the first of the largest)
     let mut ai = 0;
@@ -977,9 +1221,9 @@ fn attributes(written: &[WrittenTitle], titles: &[Title], pan_scan: bool, letter
         }
     }
     let (audio_count, audio_bytes) = audios[ai].clone();
-    let (sp_count, sp_bytes) = (sps[si].0, sps[si].1.clone());
+    let (sp_count, sp_bytes, subs) = sps[si].clone();
     for k in 1..written.len() {
-        let w = &written[k];
+        let w = written[k];
         let (n, a) = &audios[k];
         let (m, sp, _) = &sps[k];
         let same = w.stream().frame == first.frame
@@ -987,15 +1231,207 @@ fn attributes(written: &[WrittenTitle], titles: &[Title], pan_scan: bool, letter
             && a[..8 * n] == audio_bytes[..8 * n]
             && sp[..6 * m] == sp_bytes[..6 * m];
         if !same {
-            return vts(format!("title {} differs in its streams from title 1 (one titleset, one set of attributes)", w.number));
+            return vts(format!("{what} {} differs in its streams from {what} 1 (one titleset, one set of attributes)", w.number));
         }
     }
-    Ok((video, audio_count, audio_bytes, sp_count, sp_bytes))
+    Ok((video, audio_count, audio_bytes, sp_count, sp_bytes, subs))
+}
+
+/// The VOBs and tables of a menu domain (a titleset's, or the VMG's with
+/// `vmgm`), as menu_domain returns them.
+pub struct MenuDomain {
+    pub written: Vec<WrittenTitle>,
+    pub pgci_ut: Vec<u8>,
+    pub c_adt: Vec<u8>,
+    pub admap: Vec<u8>,
+    pub attributes: Vec<u8>,
+}
+
+impl MenuDomain {
+    pub fn sectors(&self) -> i64 {
+        self.written.iter().map(|w| w.sectors).sum()
+    }
+
+    /// The menus' VOBs, one after the other.
+    pub fn vob(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for w in &self.written {
+            if let Some(p) = w.parts.first() {
+                out.extend_from_slice(p[0].buf.base());
+            }
+        }
+        out
+    }
+}
+
+/// The VOBs and tables of a menu domain: the written menus (with their
+/// bytes), VTSM/VMGM_PGCI_UT, C_ADT, VOBU_ADMAP and the attributes. `frame`
+/// and `video` stand in when no menu has a stream. From dvdauthor's output:
+/// a domain always has its main menu, the root (the title menu in the
+/// VMG): when no menu is marked so, the first menu becomes it, and the key
+/// it was marked for gets a program chain of its own that links to the
+/// first menu; a titleset without a PTT menu gets one that links to the
+/// first menu too.
+#[allow(clippy::too_many_arguments)]
+pub fn menu_domain(menus: &[Menu], language: &Option<String>, mut offset: i64, pan_scan: bool, letterbox: bool,
+                   frame_in: Option<f64>, video: Option<[u8; 2]>, vmgm: bool) -> Result<MenuDomain> {
+    let lang_ = lang(language)?;
+    let main = if vmgm { "title" } else { "root" };
+    let mut entries: Vec<Option<String>> = menus.iter().map(|m| m.entry.clone()).collect();
+    let mut displaced: Option<Option<String>> = None;
+    if !menus.is_empty() && !entries.iter().any(|e| e.as_deref() == Some(main)) {
+        displaced = Some(entries[0].replace(main.to_string()));
+    }
+    let mut written: Vec<WrittenTitle> = Vec::new();
+    let mut letterboxed = false; // a 16:9 menu with buttons carries a letterbox stream
+    for (n, m) in menus.iter().enumerate() {
+        let n = n as i64 + 1;
+        if m.up.int().is_none_or(|u| !(0..=menus.len() as i64).contains(&u)) {
+            return vts(format!("menu {n}: up {}: the domain has {} menus", m.up.repr(), menus.len()));
+        }
+        let Some(path) = &m.stream else {
+            menus_::check(m, 1 << 12, 1 << 12)?;
+            written.push(WrittenTitle {
+                number: n, vob_id: 0, sectors: 0, first_sector: offset, cells: vec![], programs: vec![], angles: 1,
+                chunks: vec![], timeline: vec![], end: 0, vobu_sectors: vec![], parts: vec![], uops: 0,
+            });
+            continue;
+        };
+        let (extra, hli);
+        if !m.buttons.is_empty() {
+            let probe = ps::scan(&ps::drop_padding(&mapped::read(path)?))?;
+            let Some((width, height, aspect, _)) = probe.sequence else {
+                return vts(format!("menu {n}: the video has no sequence header"));
+            };
+            let (width, height) = (width as i64, height as i64);
+            menus_::check(m, width, height)?;
+            let unit = menus_::unit(m, width, height, false)?;
+            let s_ptm = nav::vobus(&probe)?[0].s_ptm;
+            // (opted out: 0.4.2's one normal group)
+            let kinds = if m.letterbox_buttons.truthy() { menus_::groups(aspect == 3, letterbox, pan_scan) } else { vec![] };
+            hli = Some(menus_::hli(m, s_ptm, &kinds, height)?);
+            if kinds.contains(&menus_::GROUP_LETTERBOX) {
+                // (the wide overlay first, as sub-stream 0x20, then the
+                // letterboxed one, 0x21)
+                extra = Extra::Two(unit, menus_::unit(m, width, height, true)?);
+                letterboxed = true;
+            } else {
+                extra = Extra::One(unit);
+            }
+        } else {
+            menus_::check(m, 1 << 12, 1 << 12)?;
+            (extra, hli) = (Extra::Nothing, None);
+        }
+        let w = prepare(n, n, path, &m.cells, offset, extra, hli)?;
+        offset += w.sectors;
+        written.push(w);
+    }
+    let kinds: Vec<&str> = entries.iter().filter_map(|e| e.as_deref()).filter(|e| !e.is_empty()).collect();
+    if (1..kinds.len()).any(|k| kinds[..k].contains(&kinds[k])) {
+        return vts("two menus answer the same key");
+    }
+    let with_vob: Vec<&WrittenTitle> = written.iter().filter(|w| w.stream_opt().is_some()).collect();
+    let (frame, video_attr, audio_count, audio_bytes, mut sp_count, sp_bytes, mut subs);
+    if !with_vob.is_empty() {
+        frame = with_vob[0].stream().frame.unwrap_or(f64::NAN);
+        let none_a: Vec<&[Audio]> = vec![&[]; with_vob.len()];
+        let none_s: Vec<&[Subpicture]> = vec![&[]; with_vob.len()];
+        (video_attr, audio_count, audio_bytes, sp_count, sp_bytes, subs) =
+            attributes(&with_vob, &none_a, &none_s, pan_scan, letterbox, "menu", (false, false))?;
+        if letterboxed {
+            // the letterbox stream is named in the wide stream's entry, not
+            // counted as a stream of its own (dvdauthor's menu attributes
+            // count one subpicture stream)
+            subs.retain(|&k| k != 0x21);
+            sp_count = subs.len();
+        }
+    } else {
+        let (Some(f), Some(v)) = (frame_in, video) else {
+            return vts("menus without streams: the frame rate and video attributes are needed");
+        };
+        (frame, video_attr, audio_count, audio_bytes, sp_count, sp_bytes, subs) = (f, v, 0, vec![0; 64], 0, vec![0; 192], vec![]);
+    }
+    let mut pgcs = Vec::new();
+    let mut cats: Vec<i64> = Vec::new();
+    let exit = vec![EXIT.to_vec()];
+    for ((m, w), entry) in menus.iter().zip(&written).zip(&entries) {
+        let cat = match entry.as_deref() {
+            Some(e) if !e.is_empty() => (0x80 | menus_::entry_type(e)) << 24,
+            _ => 0,
+        };
+        let colours = menus_::palette(m)?;
+        let spec = PgcSpec {
+            pre: &m.pre,
+            post: if m.post.is_empty() { &exit } else { &m.post },
+            cell_commands: &[],
+            palette: &colours,
+            stills: &[],
+            uops: m.uops,
+            links: (0, 0, m.up.int().unwrap()),
+            title: false,
+            last_still: if w.cells.is_empty() { 0 } else { menus_::still_time(m)? },
+            // (each program chain names its own streams: a menu opted out of
+            // the letterbox buttons keeps 0.4.2's entry)
+            letterbox_sub: if letterboxed && m.letterbox_buttons.truthy() { Some(1) } else { None },
+        };
+        pgcs.push(pgc(&spec, w, frame, &subs, video_attr)?);
+        cats.push(cat);
+    }
+    let mut flags = 0;
+    for k in &kinds {
+        flags |= menus_::entry_flag(k);
+    }
+    let mut pads: Vec<String> = Vec::new();
+    if let Some(Some(d)) = &displaced {
+        if d != "ptt" {
+            pads.push(d.clone()); // (served by the root menu, which was it)
+        }
+    }
+    if !vmgm && !kinds.contains(&"ptt") {
+        pads.push("ptt".into());
+    }
+    for kind in &pads {
+        // (LinkPGCN 1: dvdauthor links these to the first menu, whichever it
+        // is, not to the root menu when that comes later)
+        pgcs.push(empty_pgc(&[[0x20, 4, 0, 0, 0, 0, 0, 1]])?);
+        cats.push((0x80 | menus_::entry_type(kind)) << 24);
+        flags |= menus_::entry_flag(kind);
+    }
+    let mut lu = Vec::new();
+    lu.extend_from_slice(&py::u16_be(pgcs.len() as i64)?);
+    lu.extend_from_slice(&[0; 6]);
+    let mut o = 8 + 8 * pgcs.len() as i64;
+    for (cat, p) in cats.iter().zip(&pgcs) {
+        lu.extend_from_slice(&py::u32_be(*cat)?);
+        lu.extend_from_slice(&py::u32_be(o)?);
+        o += p.len() as i64;
+    }
+    lu[4..8].copy_from_slice(&py::u32_be(o - 1)?);
+    for p in &pgcs {
+        lu.extend_from_slice(p);
+    }
+    let mut pgci_ut = Vec::new();
+    pgci_ut.extend_from_slice(&[0, 1, 0, 0]);
+    pgci_ut.extend_from_slice(&py::u32_be(8 + 8 + lu.len() as i64 - 1)?);
+    pgci_ut.extend_from_slice(&lang_);
+    pgci_ut.push(0);
+    pgci_ut.push(py::byte(flags)?);
+    pgci_ut.extend_from_slice(&py::u32_be(16)?);
+    pgci_ut.extend(lu);
+    let (c_adt, admap) = address_tables(&with_vob)?;
+    let mut attrs = vec![0u8; 0x100];
+    attrs[0..2].copy_from_slice(&video_attr);
+    py::put_u16(&mut attrs, 2, audio_count as i64)?;
+    attrs[4..0x44].copy_from_slice(&audio_bytes);
+    py::put_u16(&mut attrs, 0x54, sp_count as i64)?;
+    attrs[0x56..0x5C].copy_from_slice(&sp_bytes[..6]);
+    drop(with_vob);
+    Ok(MenuDomain { written, pgci_ut, c_adt, admap, attributes: attrs })
 }
 
 /// VTS_C_ADT (the cells by VOB and cell number, the VOBs counted) and
 /// VTS_VOBU_ADMAP (every VOBU's sector, in order).
-fn address_tables(written: &[WrittenTitle]) -> Result<(Vec<u8>, Vec<u8>)> {
+fn address_tables(written: &[&WrittenTitle]) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut cells: Vec<&Cell> = written.iter().flat_map(|w| &w.cells).collect();
     cells.sort_by_key(|c| (c.vob_id, c.cell_id));
     let mut vobs: Vec<i64> = cells.iter().map(|c| c.vob_id).collect();
@@ -1022,12 +1458,14 @@ fn address_tables(written: &[WrittenTitle]) -> Result<(Vec<u8>, Vec<u8>)> {
 }
 
 /// Write titleset `vts` (1..99) into `folder` (a VIDEO_TS folder): the
-/// title VOBs, VTS_nn_0.IFO and VTS_nn_0.BUP. `pan_scan` and `letterbox`
-/// say whether a player may show a 16:9 picture that way on a 4:3 set;
-/// `captions` whether the titles' video carries line-21 closed captions in
-/// field 1 and in field 2.
-pub fn write(folder: &str, vts_: i64, titles: &[Title], pan_scan: bool, letterbox: bool, captions: (bool, bool))
-    -> Result<Titleset> {
+/// title VOBs, the menu VOB if there are menus, VTS_nn_0.IFO and
+/// VTS_nn_0.BUP. `language` is the menus' language unit. `pan_scan` and
+/// `letterbox` say whether a player may show a 16:9 picture that way on a
+/// 4:3 set; `captions` whether the titles' video carries line-21 closed
+/// captions in field 1 and in field 2.
+#[allow(clippy::too_many_arguments)]
+pub fn write(folder: &str, vts_: i64, titles: &[Title], menus: &[Menu], language: &Option<String>, pan_scan: bool,
+             letterbox: bool, captions: (bool, bool)) -> Result<Titleset> {
     if !(1..=99).contains(&vts_) {
         return vts(format!("titleset {vts_}: titlesets are numbered 1 to 99"));
     }
@@ -1042,16 +1480,27 @@ pub fn write(folder: &str, vts_: i64, titles: &[Title], pan_scan: bool, letterbo
         offset = o;
         vob_id = v;
     }
-    write_written(folder, vts_, titles, written, pan_scan, letterbox, captions)
+    write_written(folder, vts_, titles, written, menus, language, pan_scan, letterbox, captions)
 }
 
-fn write_written(folder: &str, vts_: i64, titles: &[Title], written: Vec<WrittenTitle>, pan_scan: bool,
-                 letterbox: bool, captions: (bool, bool)) -> Result<Titleset> {
+#[allow(clippy::too_many_arguments)]
+fn write_written(folder: &str, vts_: i64, titles: &[Title], mut written: Vec<WrittenTitle>, menus: &[Menu],
+                 language: &Option<String>, pan_scan: bool, letterbox: bool, captions: (bool, bool)) -> Result<Titleset> {
     let frame = written[0].stream().frame.unwrap();
-    let (video, audio_count, audio, sp_count, subpictures) =
-        attributes(&written, titles, pan_scan, letterbox, captions)?;
-    let menu_attributes = [0u8; 0x100];
-    let menu_sectors = 0i64;
+    let refs: Vec<&WrittenTitle> = written.iter().collect();
+    let audio: Vec<&[Audio]> = titles.iter().map(|t| &t.audio[..]).collect();
+    let subpics: Vec<&[Subpicture]> = titles.iter().map(|t| &t.subpictures[..]).collect();
+    let (video, audio_count, audio, sp_count, subpictures, _) =
+        attributes(&refs, &audio, &subpics, pan_scan, letterbox, "title", captions)?;
+    drop(refs);
+    let domain = if menus.is_empty() {
+        None
+    } else {
+        // (menus of commands alone take the titles' picture format)
+        Some(menu_domain(menus, language, 0, pan_scan, letterbox, Some(frame), Some(video), false)?)
+    };
+    let menu_attributes = domain.as_ref().map_or(vec![0u8; 0x100], |d| d.attributes.clone());
+    let menu_sectors = domain.as_ref().map_or(0, |d| d.sectors());
 
     // the tables
     let mut ptt_parts = Vec::new();
@@ -1075,8 +1524,20 @@ fn write_written(folder: &str, vts_: i64, titles: &[Title], written: Vec<Written
     for (t, w) in titles.iter().zip(&written) {
         let mut subs: Vec<u8> = w.stream().subpictures.iter().map(|s| s.0).collect();
         subs.sort();
-        pgcs.push(pgc(&t.pre, &t.post, &t.cell_commands, w, frame, &subs, &t.palette, &t.stills, t.uops, video,
-                      (t.next_pgc, t.prev_pgc, t.up_pgc))?);
+        let pre = title_pre(t);
+        let spec = PgcSpec {
+            pre: &pre,
+            post: &t.post,
+            cell_commands: &t.cell_commands,
+            palette: &t.palette,
+            stills: &t.stills,
+            uops: t.uops,
+            links: (t.next_pgc, t.prev_pgc, t.up_pgc),
+            title: true,
+            last_still: 0,
+            letterbox_sub: None,
+        };
+        pgcs.push(pgc(&spec, w, frame, &subs, video)?);
     }
     let mut pgci = Vec::new();
     pgci.extend_from_slice(&py::u16_be(pgcs.len() as i64)?);
@@ -1096,9 +1557,19 @@ fn write_written(folder: &str, vts_: i64, titles: &[Title], written: Vec<Written
         maps.push(time_map(w, frame)?);
     }
     let tmapt = table(8, &maps)?;
-    let (c_adt, admap) = address_tables(&written)?;
+    let (c_adt, admap) = address_tables(&written.iter().collect::<Vec<_>>())?;
 
-    let order = [("ptt", ptt), ("pgci", pgci), ("tmapt", tmapt), ("c_adt", c_adt), ("admap", admap)];
+    let mut order: Vec<(&str, Vec<u8>)> = vec![("ptt", ptt), ("pgci", pgci)];
+    if let Some(d) = &domain {
+        order.push(("vtsm_pgci_ut", d.pgci_ut.clone()));
+    }
+    order.push(("tmapt", tmapt));
+    if let Some(d) = &domain {
+        order.push(("vtsm_c_adt", d.c_adt.clone()));
+        order.push(("vtsm_admap", d.admap.clone()));
+    }
+    order.push(("c_adt", c_adt));
+    order.push(("admap", admap));
     let mut tables = Vec::new();
     let mut sectors = 1i64;
     let mut pointers: BTreeMap<&str, i64> = BTreeMap::new();
@@ -1108,6 +1579,7 @@ fn write_written(folder: &str, vts_: i64, titles: &[Title], written: Vec<Written
         sectors += (t.len() / SECTOR) as i64;
         tables.push(t);
     }
+    let get = |k: &str| pointers.get(k).copied().unwrap_or(0);
     let last = written.last().unwrap();
     let vob_sectors = last.first_sector + last.sectors;
     let mut mat = vec![0u8; SECTOR];
@@ -1116,10 +1588,10 @@ fn write_written(folder: &str, vts_: i64, titles: &[Title], written: Vec<Written
     py::put_u32(&mut mat, 0x1C, sectors - 1)?;
     py::put_u16(&mut mat, 0x20, 0x0011)?;
     py::put_u32(&mut mat, 0x80, 0x7FF)?;
-    py::put_u32(&mut mat, 0xC0, 0)?;
+    py::put_u32(&mut mat, 0xC0, if domain.is_some() { sectors } else { 0 })?;
     py::put_u32(&mut mat, 0xC4, sectors + menu_sectors)?;
-    for (k, x) in [pointers["ptt"], pointers["pgci"], 0, pointers["tmapt"], 0, 0, pointers["c_adt"], pointers["admap"]]
-        .iter().enumerate() {
+    for (k, x) in [get("ptt"), get("pgci"), get("vtsm_pgci_ut"), get("tmapt"), get("vtsm_c_adt"), get("vtsm_admap"),
+                   get("c_adt"), get("admap")].iter().enumerate() {
         py::put_u32(&mut mat, 0xC8 + 4 * k, *x)?;
     }
     mat[0x100..0x200].copy_from_slice(&menu_attributes);
@@ -1140,9 +1612,22 @@ fn write_written(folder: &str, vts_: i64, titles: &[Title], written: Vec<Written
         std::fs::write(&path, &ifo).map_err(|e| os_error(&e, &path.to_string_lossy()))?;
         files.push(name);
     }
+    if menu_sectors != 0 {
+        if menu_sectors > VOB_FILE_SECTORS {
+            return vts("the menus are larger than one VOB file");
+        }
+        let name = format!("VTS_{vts_:02}_0.VOB");
+        let path = Path::new(folder).join(&name);
+        std::fs::write(&path, domain.as_ref().unwrap().vob()).map_err(|e| os_error(&e, &path.to_string_lossy()))?;
+        files.push(name);
+    }
     files.extend(write_vobs(folder, vts_, &written)?);
+    for (t, w) in titles.iter().zip(written.iter_mut()) {
+        w.uops = t.uops;
+    }
     let attributes = ifo[0x100..0x400].to_vec();
-    Ok(Titleset { vts: vts_, ifo_sectors: sectors, vob_sectors, files, menu_sectors, titles: written, attributes })
+    let menus = domain.as_ref().map_or(0, |d| d.written.len());
+    Ok(Titleset { vts: vts_, ifo_sectors: sectors, vob_sectors, files, menu_sectors, menus, titles: written, attributes })
 }
 
 /// The title VOBs as VTS_nn_1.VOB, VTS_nn_2.VOB, ... each at most

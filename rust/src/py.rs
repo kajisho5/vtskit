@@ -254,3 +254,48 @@ mod tests {
         assert_eq!(b, [0, 0x12, 0x34, 0]);
     }
 }
+
+/// A value as Python holds it after json.load, where the code checks its
+/// type itself (isinstance) and prints its repr().
+#[derive(Clone, Debug, PartialEq)]
+pub enum Val {
+    None,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    List(Vec<Val>),
+}
+
+impl Val {
+    pub fn repr(&self) -> String {
+        match self {
+            Val::None => "None".into(),
+            Val::Bool(b) => (if *b { "True" } else { "False" }).into(),
+            Val::Int(i) => i.to_string(),
+            Val::Float(x) => float_repr(*x),
+            Val::Str(s) => repr_str(s),
+            Val::List(v) => format!("[{}]", v.iter().map(|x| x.repr()).collect::<Vec<_>>().join(", ")),
+        }
+    }
+
+    /// isinstance(v, int) (a bool is one), and its value
+    pub fn int(&self) -> Option<i64> {
+        match self {
+            Val::Int(i) => Some(*i),
+            Val::Bool(b) => Some(*b as i64),
+            _ => None,
+        }
+    }
+
+    pub fn truthy(&self) -> bool {
+        match self {
+            Val::None => false,
+            Val::Bool(b) => *b,
+            Val::Int(i) => *i != 0,
+            Val::Float(x) => *x != 0.0,
+            Val::Str(s) => !s.is_empty(),
+            Val::List(v) => !v.is_empty(),
+        }
+    }
+}
