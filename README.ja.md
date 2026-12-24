@@ -40,6 +40,10 @@ pip install vtskit
 
 リリースはバージョン番号で決まります。`pyproject.toml`（と `vtskit/__init__.py`）のバージョンがまだタグの無い番号で `main` に入ると、`.github/workflows/release.yml` がテスト・ビルド・タグ付きの GitHub リリース・PyPI 公開まで行います。バージョンを上げた PR をマージするだけで済みます（手で `v*` タグを打っても同じように動きます）。PyPI 側にはこのリポジトリとワークフローが trusted publisher として登録してあります。oncemore は vtskit をインストールせず、リリースの写しを `oncemore/_vendor/vtskit` として持ち、`tools/vendor.py vtskit --pypi <版>` で PyPI から取り込みます（新しいリリースが出た日には、oncemore 側でそのプルリクエストが自動で作られます）。
 
+## 版の番号
+
+1.0.0 の中身は 0.7.3 と同じで、変わったのは番号だけです。[oncemore](https://github.com/kajisho5/oncemore) はこれでDVDを作っています。Python のパッケージと Rust のクレートが書くバイト列は同じです。対象は、この README に書いてある関数、コマンド、`contract/contract.json` です。これからは、それらを使う側が動かなくなる変更と、不具合の修正ではないのに同じ入力から違うバイト列ができる変更のときに、最初の数字を上げます。
+
 ## いまあるもの
 
 計画の 4 ステップがすべて入り、タイトル、メニュー、字幕、アングルのあるディスクを書け、dvdauthor の命令言語も変換でき、oncemore はこれでディスクを書いています。

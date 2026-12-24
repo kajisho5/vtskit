@@ -1,27 +1,27 @@
 {
   "skill_id": "vtskit",
   "id": "vtskit",
-  "version": "0.7.3",
+  "version": "1.0.0",
   "contract_version": "1.0",
   "provides": [
     {
       "id": "dvd.titleset",
-      "lifecycle": "EXPERIMENTAL",
+      "lifecycle": "STABLE",
       "tool_id": "vtskit/titleset"
     },
     {
       "id": "dvd.video_manager",
-      "lifecycle": "EXPERIMENTAL",
+      "lifecycle": "STABLE",
       "tool_id": "vtskit/vmg"
     },
     {
       "id": "dvd.subtitles",
-      "lifecycle": "EXPERIMENTAL",
+      "lifecycle": "STABLE",
       "tool_id": "vtskit/subtitles"
     },
     {
       "id": "dvd.bitrate_plan",
-      "lifecycle": "EXPERIMENTAL",
+      "lifecycle": "STABLE",
       "tool_id": "vtskit/plan"
     }
   ],

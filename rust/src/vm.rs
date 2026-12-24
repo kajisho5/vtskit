@@ -287,6 +287,16 @@ pub fn break_() -> Instruction {
     ins(Kind::Special, &[0, 2])
 }
 
+/// The 8 bytes of a command whose list now begins `by` lines further on: the
+/// line a Goto (or a SetTmpPML) names moves with it.
+pub fn moved(command: &[u8], by: u8) -> Vec<u8> {
+    let mut c = command.to_vec();
+    if c.len() == 8 && c[0] >> 5 == 0 && matches!(c[1] & 0x0F, 1 | 3) {
+        c[7] = c[7].saturating_add(by);
+    }
+    c
+}
+
 // --- type 1, Direct 0: links within the domain ------------------------------
 
 fn button_bits(button: &Op) -> Result<i64> {

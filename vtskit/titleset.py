@@ -816,10 +816,11 @@ def _lay_title(number, title, offset, vob_id, loaded):
 def _pre(title):
     """A title's pre commands: with buttons, first the first button
     highlighted (SetHL_BTNN 1), as dvdauthor writes it for a title with
-    buttons (tests/test_title_buttons.py)."""
+    buttons (tests/test_title_buttons.py). The title's own then stand one
+    line further on, and the lines they go to as well."""
     if not title.buttons:
         return tuple(title.pre)
-    return (vm.set_hl_btnn(1 << 10).encode(),) + tuple(title.pre)
+    return (vm.set_hl_btnn(1 << 10).encode(),) + tuple(vm.moved(c, 1) for c in title.pre)
 
 
 def _title_buttons(number, title, loaded, part_start):

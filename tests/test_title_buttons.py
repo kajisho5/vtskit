@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from xml.sax.saxutils import escape
 
 from vtskit import VtsError, lang, menu, ps, spu, subtitles, titleset, vm, vmg
 from vtskit.menu import Button, TitleButtons
@@ -105,6 +106,21 @@ class TestTitleButtons(unittest.TestCase):
         # spumux's buttons over the whole title, then dvdauthor; vtskit
         # given the same stream and buttons without an end writes the same
         # VOB (dvdauthor writes the HLI in every VOBU, never ending) and IFO
+        self.whole_title("")
+
+    def test_pre_commands_that_go_to_a_line(self):
+        # the SetHL_BTNN before them moves every line by one: a Goto that
+        # still named the old one went into the commands it should pass
+        text = ("g3 = 1; if (subtitle >= 2) { if (subtitle < 64) { subtitle = 0; } } "
+                "if (subtitle >= 66) { subtitle = 0; }")
+        pre = self.whole_title(text)
+        self.assertEqual([c[7] for c in pre if c[:2] in (b"\x00\xf1", b"\x00\xc1")], [6, 6, 8])
+        self.assertEqual(len(pre), 8)
+        self.assertEqual(vm.moved(bytes.fromhex("0003000000000405"), 1).hex(), "0003000000000406")
+        for other in ("0000000000000000", "0002000000000000", "5100000080000000", "2004000000000003"):
+            self.assertEqual(vm.moved(bytes.fromhex(other), 1).hex(), other)
+
+    def whole_title(self, pre):
         t = self.tmp
         png(f"{t}/hl.png", 720, 480, RECTS, (255, 255, 0))
         png(f"{t}/sel.png", 720, 480, RECTS, (255, 0, 0))
@@ -119,10 +135,12 @@ class TestTitleButtons(unittest.TestCase):
             subprocess.run(["spumux", "-s", "0", f"{t}/spu.xml"], stdin=src, stdout=dst, check=True,
                            stderr=subprocess.DEVNULL, env=ENV)
         texts = ["g1 = 2; g2 = 3; jump title 2 chapter 1;", "exit;"]
+        # (dvdauthor highlights the first button itself only in a title without a pre of its own)
+        given = f"<pre>button = 1024; {escape(pre)}</pre>" if pre else ""
         with open(f"{t}/dvd.xml", "w") as f:
-            f.write(f'<dvdauthor dest="{t}/dvd"><vmgm/><titleset><titles>'
+            f.write(f'<dvdauthor dest="{t}/dvd-{len(pre)}"><vmgm/><titleset><titles>'
                     '<video format="ntsc" aspect="4:3"/><audio format="ac3" channels="2" lang="en"/>'
-                    f'<pgc><vob file="{sp}"/><button name="b1">{texts[0]}</button>'
+                    f'<pgc>{given}<vob file="{sp}"/><button name="b1">{texts[0]}</button>'
                     f'<button name="b2">{texts[1]}</button><post>jump title 2;</post></pgc>'
                     f'<pgc><vob file="{self.short}"/></pgc></titles></titleset></dvdauthor>')
         subprocess.run(["dvdauthor", "-x", f"{t}/dvd.xml"], check=True, capture_output=True, env=ENV)
@@ -133,10 +151,11 @@ class TestTitleButtons(unittest.TestCase):
         tb = buttons(0, None)
         for b, c in zip(tb.buttons, commands):
             b.command = c
-        mine = f"{t}/mine-whole"
-        titleset.write(mine, 1, [Title(sp, audio=(Audio("en", 2),), post=tuple(post), buttons=(tb,)),
+        mine = f"{t}/mine-{len(pre)}"
+        own = tuple(disc.compile(pre, "vts", 1)) if pre else ()
+        titleset.write(mine, 1, [Title(sp, audio=(Audio("en", 2),), pre=own, post=tuple(post), buttons=(tb,)),
                                  Title(self.short, audio=(Audio("en", 2),))])
-        theirs = f"{t}/dvd/VIDEO_TS"
+        theirs = f"{t}/dvd-{len(pre)}/VIDEO_TS"
         a, b = read(f"{mine}/VTS_01_1.VOB"), read(f"{theirs}/VTS_01_1.VOB")
         self.assertEqual([n[2] for n in navs(a)], [n[2] for n in navs(b)])
         self.assertEqual(a, b)
@@ -147,6 +166,10 @@ class TestTitleButtons(unittest.TestCase):
         pgc = struct.unpack_from(">I", a, 0xCC)[0] * 2048 + 16
         self.assertEqual(a[:pgc + 0xA4], b[:pgc + 0xA4])
         self.assertEqual(a[pgc + 0xE4:], b[pgc + 0xE4:])
+        chains = struct.unpack_from(">I", a, 0xCC)[0] * 2048
+        first = chains + struct.unpack_from(">I", a, chains + 12)[0]
+        table = first + struct.unpack_from(">H", a, first + 0xE4)[0]
+        return [a[table + 8 + 8 * k:table + 16 + 8 * k] for k in range(struct.unpack_from(">H", a, table)[0])]
 
     def stretch_disc(self, start, end):
         """Title 1 (10 s) with buttons from `start` to `end` (button 1:
