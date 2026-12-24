@@ -26,10 +26,10 @@ def contract():
         "version": __version__,
         "contract_version": CONTRACT_VERSION,
         "provides": [
-            {"id": "dvd.titleset", "lifecycle": "EXPERIMENTAL", "tool_id": "vtskit/titleset"},
-            {"id": "dvd.video_manager", "lifecycle": "EXPERIMENTAL", "tool_id": "vtskit/vmg"},
-            {"id": "dvd.subtitles", "lifecycle": "EXPERIMENTAL", "tool_id": "vtskit/subtitles"},
-            {"id": "dvd.bitrate_plan", "lifecycle": "EXPERIMENTAL", "tool_id": "vtskit/plan"},
+            {"id": "dvd.titleset", "lifecycle": "STABLE", "tool_id": "vtskit/titleset"},
+            {"id": "dvd.video_manager", "lifecycle": "STABLE", "tool_id": "vtskit/vmg"},
+            {"id": "dvd.subtitles", "lifecycle": "STABLE", "tool_id": "vtskit/subtitles"},
+            {"id": "dvd.bitrate_plan", "lifecycle": "STABLE", "tool_id": "vtskit/plan"},
         ],
         # No Skill dependencies (ffmpeg-skill is not used).
         "dependencies": [],

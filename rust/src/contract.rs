@@ -18,7 +18,7 @@ fn tool(id: &str, python: &str, description: &str) -> Json {
 }
 
 pub fn contract() -> Json {
-    let provides = |id: &str, tool: &str| obj(vec![("id", s(id)), ("lifecycle", s("EXPERIMENTAL")), ("tool_id", s(tool))]);
+    let provides = |id: &str, tool: &str| obj(vec![("id", s(id)), ("lifecycle", s("STABLE")), ("tool_id", s(tool))]);
     obj(vec![
         ("skill_id", s("vtskit")),
         ("id", s("vtskit")),

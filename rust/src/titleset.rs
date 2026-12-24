@@ -31,6 +31,7 @@ use crate::nav::{self, CellRef, Ilvu, Vobu};
 use crate::ps::{self, Stream, SECTOR};
 use crate::py::{self, Num};
 use crate::spu;
+use crate::vm;
 
 pub const VOB_FILE_SECTORS: i64 = 524272; // one VOB file is under 1 GiB (Inside DVD-Video)
 pub const EXIT: [u8; 8] = [0x30, 0x01, 0, 0, 0, 0, 0, 0]; // the VM command Exit (dvdinfo vmi.html)
@@ -1021,7 +1022,9 @@ fn title_pre(title: &Title) -> Vec<Vec<u8>> {
     if !title.buttons.is_empty() {
         out.push(vec![0x56, 0, 0, 0, 0x04, 0, 0, 0]);
     }
-    out.extend(title.pre.iter().cloned());
+    // (they stand one line further on, and the lines they go to as well)
+    let by = out.len() as u8;
+    out.extend(title.pre.iter().map(|c| vm::moved(c, by)));
     out
 }
 

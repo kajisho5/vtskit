@@ -579,6 +579,9 @@ def menu_cases(p, title, menu, wide):
     yield tts("a normal of one", {**tb, "normal": [1]})
     yield tts("a button outside", {**tb, "buttons": [{"rect": [0, 0, 721, 10], "command": B}]})
     yield tts("with chapters and pre commands", tb, chapters=[0, 0.5], pre=["7100000400000000"])
+    yield tts("with pre commands that go to a line", tb, pre=["00f1008200020003", "5100000080000000", "0003000000000401",
+                                                              "00010000000000ff", "0000000000000000"])
+    yield tts("with a pre command of 7 bytes", tb, pre=["00010000000001"])
     yield f"titleset, title buttons over parts", ts({"parts": [p(title), p(title)], "buttons": [
         {**tb, "start": 0.3, "end": None}]})
     yield f"titleset, title buttons over angles", ts({"parts": [{"angles": [p(title), p(title)]}], "buttons": [

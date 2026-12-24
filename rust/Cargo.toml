@@ -1,6 +1,6 @@
 [package]
 name = "vtskit"
-version = "0.7.3"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.82"
 description = "DVD-Video authoring: program streams, navigation packs, subtitles, menus, titlesets, the video manager and the command language (a Rust port of the Python package, byte for byte)"

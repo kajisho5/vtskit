@@ -172,6 +172,14 @@ def break_():
     return _ins("special", 0, 2)
 
 
+def moved(command, by):
+    """The 8 bytes of a command whose list now begins `by` lines further on:
+    the line a Goto (or a SetTmpPML) names moves with it."""
+    if len(command) != 8 or command[0] >> 5 or command[1] & 0x0F not in (1, 3):
+        return command
+    return bytes(command[:7]) + bytes((min(command[7] + by, 255),))
+
+
 # --- type 1, Direct 0: links within the domain -----------------------------
 
 def _button(button):

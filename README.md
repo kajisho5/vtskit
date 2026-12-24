@@ -85,6 +85,16 @@ carries a copy of each release as `oncemore/_vendor/vtskit`, taken from
 PyPI with its `tools/vendor.py vtskit --pypi <version>` (a pull request
 does it there each day a newer release is out).
 
+## Versions
+
+1.0.0 is 0.7.3 with one fault repaired (in a title with buttons, a start command
+that goes to another line went to the one before it):
+[oncemore](https://github.com/kajisho5/oncemore) makes its DVDs with it, and the
+Python package and the Rust crate write the same bytes. It covers what this README describes: the functions, the command
+line and `contract/contract.json`. From here on the first number goes up when a
+change breaks a caller of these, or when the same input gives other bytes and no
+fault was the reason.
+
 ## What is here now
 
 The four steps of the plan are in: discs with titles, menus, subtitles and
