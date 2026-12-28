@@ -45,7 +45,8 @@ path, or "parts": [path or {"angles": [path, ...], "seamless": true,
 contrast)], "select": [...], "normal": [...] or null, "cells": [seconds],
 "pre": [hex], "post": [hex], "entry": "root", "first_button": 0,
 "button_offset": 0, "uops": 0, "still": null, "up": 0,
-"letterbox_buttons": true}; a BUTTON {"rect": [x0, y0, x1, y1], "command":
+"letterbox_buttons": true, "emphasis": [[normal, highlight, select]] (a
+colour or null each)}; a BUTTON {"rect": [x0, y0, x1, y1], "command":
 hex, "up": 0, "down": 0, "left": 0, "right": 0, "auto": false}; BUTTONS
 (a title's) {"start": s, "end": s or null, "buttons": [BUTTON],
 "highlight": [entry, contrast], "select": [...], "normal": [...] or null,
@@ -194,7 +195,7 @@ def _menu(d):
         tuple(d.get("cells", (0.0,))), tuple(bytes.fromhex(c) for c in d.get("pre", ())),
         tuple(bytes.fromhex(c) for c in d.get("post", ())), d.get("entry"), d.get("first_button", 0),
         d.get("button_offset", 0), d.get("uops", 0), d.get("still"), d.get("up", 0),
-        d.get("letterbox_buttons", True))
+        d.get("letterbox_buttons", True), tuple(tuple(_pair(c) for c in code) for code in d.get("emphasis", ())))
 
 
 def _titleset(spec, folder):

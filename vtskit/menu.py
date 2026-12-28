@@ -11,6 +11,16 @@ invisible until a button is selected. A menu may instead show its buttons
 in a `normal` colour all the time (spumux's `image`): then the palette is
 normal, highlight, selection, and the overlay draws palette 0.
 
+An overlay may use the pixel codes 2 and 3 as well, each with its own
+colours (`emphasis`): a button's letters in one colour inside a frame in
+another, or a part of the frame that is there in one state only, so that it
+is thinner selected than not. A pixel's code says which of the four entries
+of each state's colours it takes: the unit's own (dvdinfo spu.html, SET_COLOR
+and SET_CONTR) while the button is not selected, and the two halves of its
+colour table (pci_pkt.html, SL_COLI) while it is selected and activated.
+Their colours follow the others in the palette; a menu without `emphasis` is
+written as it was before 1.1.0.
+
 A menu without a stream is a program chain of commands alone (its `pre`
 runs and leaves), as dvdauthor writes a `<pgc>` without a `<vob>`.
 
@@ -97,7 +107,10 @@ class Menu:
     where a button shows when selected; by default the buttons' rectangles),
     the highlight and selection colours (Y, Cr, Cb, and a contrast 0-15,
     15 if left out), the colour the buttons show in otherwise (None: they
-    show nothing), where its cells start (seconds, as a title's chapters; a
+    show nothing), the colours of the overlay's pixel codes 2 and 3
+    (`emphasis`: for code 2, then for code 3, its (normal, highlight,
+    selection) colours as above, None in a state it does not show in),
+    where its cells start (seconds, as a title's chapters; a
     loop point), its commands, and which remote key it answers (`entry`:
     "title" in the VMG; "root", "subpicture", "audio", "angle" or "ptt" in
     a titleset; None for a menu reached by commands). `stream` None: a
@@ -118,6 +131,7 @@ class Menu:
     still: int | str | None = None  # hold the last picture: seconds 1-254, or 255 / "infinite"; None: no still
     up: int = 0                    # the menu (number in its domain, from 1) the Return key leads to; 0: none
     letterbox_buttons: bool = True  # False: a 16:9 menu keeps one normal button group and no letterbox stream (0.4.2)
+    emphasis: tuple = ()           # the colours of the overlay's codes 2 and 3: (normal, highlight, selection) each
 
 
 @dataclass
@@ -166,7 +180,7 @@ class TitleButtons:
         """The highlight information shown from `s_ptm` to `e_ptm` (the
         stretch's start and end in the VOB's time)."""
         return _hli(self.buttons, s_ptm, e_ptm, self.button_offset, self.first_button,
-                    self.highlight + self.select)
+                    [self.highlight], [self.select])
 
 
 def check_title_buttons(tb, width, height, what):
@@ -206,6 +220,7 @@ def check(menu, width, height):
     _colour(menu.select, "selection")
     if menu.normal is not None:
         _colour(menu.normal, "normal")
+    _drawn(menu)
     if menu.entry is not None and menu.entry not in ENTRY_TYPES:
         raise VtsError(f"{menu.entry!r} is not a menu entry kind")
     still_time(menu)
@@ -296,28 +311,54 @@ def overlay(menu, width, height):
     return spu.Overlay.from_rects(width, height, [b.rect for b in menu.buttons])
 
 
+def _drawn(menu):
+    """The palette's colours, and what the overlay's codes 1, 2 and 3 are
+    drawn with, a (palette entry, contrast) each, while a button is not
+    selected, selected, and activated."""
+    if len(menu.emphasis) > 2 or any(len(c) != 3 for c in menu.emphasis):
+        raise VtsError("the emphasis is up to two of (normal, highlight, selection)")
+    given = [None if menu.normal is None else _colour(menu.normal, "normal"),
+             _colour(menu.highlight, "highlight"), _colour(menu.select, "selection")]
+    colours, states = [], []
+    for c in given:
+        states.append([(0, 0) if c is None else (len(colours), c[1])])
+        if c is not None:
+            colours.append(c[0])
+    for code in menu.emphasis:
+        for state, c in zip(states, code):
+            if c is None:
+                state.append((0, 0))
+                continue
+            colour, contrast = _colour(c, "emphasis")
+            if colour not in colours:
+                colours.append(colour)
+            state.append((colours.index(colour), contrast))
+    return colours, states
+
+
 def palette(menu):
     """The program chain's colours: the normal colour if any, then the
-    highlight and the selection; none for a menu without buttons."""
-    if not menu.buttons:
-        return ()
-    colours = [_colour(menu.highlight, "highlight")[0], _colour(menu.select, "selection")[0]]
-    if menu.normal is not None:
-        colours.insert(0, _colour(menu.normal, "normal")[0])
-    return tuple(colours)
+    highlight and the selection, then those of the emphasis that are not
+    there yet; none for a menu without buttons."""
+    return tuple(_drawn(menu)[0]) if menu.buttons else ()
 
 
 def unit(menu, width, height, letterbox=False):
-    """The menu's subpicture unit: the overlay, shown in the normal colour
-    (palette 0, its contrast) or not at all; `letterbox`: squeezed for the
-    letterboxed picture."""
+    """The menu's subpicture unit: the overlay, shown in the normal colours
+    or not at all; `letterbox`: squeezed for the letterboxed picture."""
     o = overlay(menu, width, height)
     if letterbox:
         o = letterbox_overlay(o) if menu.overlay is not None else spu.Overlay.from_rects(
             width, height, [letterbox_rect(b.rect, height) for b in menu.buttons])
-    if menu.normal is None:
-        return spu.encode(o)
-    return spu.encode(o, colours=(0, 0, 0, 0), contrasts=(0, _colour(menu.normal, "normal")[1], 0, 0))
+    entries, contrasts = _codes(_drawn(menu)[1][0])
+    return spu.encode(o, colours=entries, contrasts=contrasts)
+
+
+def _codes(drawn):
+    """The palette entries and the contrasts of the four pixel codes: the
+    background shows nothing, nor does a code that is not in `drawn`."""
+    four = [(0, 0), *drawn] + [(0, 0)] * (3 - len(drawn))
+    return tuple(e for e, _ in four), tuple(c for _, c in four)
 
 
 def hli(menu, s_ptm, kinds=(), height=None):
@@ -325,18 +366,16 @@ def hli(menu, s_ptm, kinds=(), height=None):
     from 0x60 to 0x316), shown from `s_ptm`, the menu's first picture;
     `kinds`: the button groups of a 16:9 menu (`groups`), `height` its
     picture's lines."""
-    first = 1 if menu.normal is not None else 0
+    _, selected, activated = _drawn(menu)[1]
     return _hli(menu.buttons, s_ptm, 0xFFFFFFFF, menu.button_offset, menu.first_button,
-                (first, _colour(menu.highlight, "highlight")[1],
-                 first + 1, _colour(menu.select, "selection")[1]), kinds, height)
+                selected, activated, kinds, height)
 
 
-def _hli(buttons, s_ptm, e_ptm, button_offset, first_button, colours, kinds=(), height=None):
+def _hli(buttons, s_ptm, e_ptm, button_offset, first_button, selected, activated, kinds=(), height=None):
     """The highlight information (PCI 0x60 to 0x316): the buttons, shown
     from `s_ptm` to `e_ptm` (hli_s_ptm, hli_e_ptm; the user's selection
-    ends with them, btn_sl_e_ptm), drawn selected and activated with the
-    palette entries and contrasts `colours` (entry, contrast, entry,
-    contrast). `kinds`: the types of the button groups (none: one group of
+    ends with them, btn_sl_e_ptm), the overlay's codes from 1 on drawn
+    `selected` and `activated` with a (palette entry, contrast) each. `kinds`: the types of the button groups (none: one group of
     the normal type), each with the buttons in its share of the slots, the
     letterbox group's squeezed into the letterbox band of `height` lines."""
     out = bytearray(0x316 - 0x60)
@@ -352,11 +391,10 @@ def _hli(buttons, s_ptm, e_ptm, button_offset, first_button, colours, kinds=(), 
             mode |= kind << (8 - 4 * g)
     struct.pack_into(">HIIIHBBBBBB", out, 0, 1, s_ptm, e_ptm, e_ptm, mode,
                      button_offset, len(buttons), len(buttons), 0, first_button, 0)
-    # colour table 1: the pattern code, the highlight's palette entry and
-    # contrast when selected, the selection's when activated; the other
-    # codes stay as they are
-    hl, hl_c, sel, sel_c = colours
-    out[0x16:0x1E] = bytes((0x00, hl << 4, 0x00, hl_c << 4, 0x00, sel << 4, 0x00, sel_c << 4))
+    # colour table 1: selected, then activated, the palette entries of the
+    # codes 3, 2, 1 and 0 and their contrasts
+    out[0x16:0x1E] = bytes(v[k + 1] << 4 | v[k] for state in (selected, activated)
+                           for v in _codes(state) for k in (2, 0))
     for g, kind in enumerate(kinds or (None,)):
         rects = [b.rect if kind != GROUP_LETTERBOX else letterbox_rect(b.rect, height) for b in buttons]
         _buttons(out, 0x2E + 18 * g * (36 // len(kinds or (None,))), buttons, rects)

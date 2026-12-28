@@ -9,7 +9,8 @@
 //! dvdauthor's, as the Python module's docstring lists them: one group of
 //! the normal kind for a 4:3 menu, a wide, a letterbox and a pan-scan group
 //! for a 16:9 one (the letterbox group's buttons squeezed into the band a
-//! 4:3 set shows), colour table 1 with the pattern code coloured.
+//! 4:3 set shows), colour table 1 with the pattern code coloured, and the
+//! emphasis codes when the menu gives them colours.
 
 use crate::errors::{vts, Result};
 use crate::py::{Num, Val};
@@ -53,6 +54,9 @@ pub struct Menu {
     pub still: Val,
     pub up: Val,
     pub letterbox_buttons: Val,
+    /// The colours of the overlay's pixel codes 2 and 3: (normal, highlight,
+    /// selection) each, None in a state the code does not show in.
+    pub emphasis: Vec<Vec<Option<Vec<Val>>>>,
 }
 
 fn ints(c: &[i64]) -> Vec<Val> {
@@ -78,6 +82,7 @@ impl Default for Menu {
             still: Val::None,
             up: Val::Int(0),
             letterbox_buttons: Val::Bool(true),
+            emphasis: vec![],
         }
     }
 }
@@ -137,9 +142,9 @@ impl TitleButtons {
 
     /// The highlight information shown from `s_ptm` to `e_ptm`.
     pub fn hli(&self, s_ptm: i64, e_ptm: i64) -> Result<Vec<u8>> {
-        let v = |p: &[Val], k: usize| p[k].int().unwrap_or(0);
-        let colours = [v(&self.highlight, 0), v(&self.highlight, 1), v(&self.select, 0), v(&self.select, 1)];
-        hli_bytes(&self.buttons, s_ptm, e_ptm, self.button_offset, self.first_button, colours, &[], 0)
+        let pair = |p: &[Val]| [(p[0].int().unwrap_or(0), p[1].int().unwrap_or(0))];
+        hli_bytes(&self.buttons, s_ptm, e_ptm, self.button_offset, self.first_button,
+                  [&pair(&self.highlight), &pair(&self.select)], &[], 0)
     }
 }
 
@@ -197,6 +202,7 @@ pub fn check(menu: &Menu, width: i64, height: i64) -> Result<()> {
     if let Some(n) = &menu.normal {
         colour(n, "normal")?;
     }
+    drawn(menu)?;
     if let Some(e) = &menu.entry {
         if !ENTRY_TYPES.iter().any(|t| t.0 == e) {
             return vts(format!("{} is not a menu entry kind", crate::py::repr_str(e)));
@@ -313,23 +319,62 @@ pub fn overlay(menu: &Menu, width: i64, height: i64) -> Result<Overlay> {
     Overlay::from_rects(width, height, &menu.buttons.iter().map(|b| b.rect).collect::<Vec<_>>(), 1)
 }
 
+/// The palette's colours, and what the overlay's codes 1, 2 and 3 are drawn
+/// with, a (palette entry, contrast) each, while a button is not selected,
+/// selected, and activated.
+type Drawn = (Vec<(i64, i64, i64)>, [Vec<(i64, i64)>; 3]);
+
+fn drawn(menu: &Menu) -> Result<Drawn> {
+    if menu.emphasis.len() > 2 || menu.emphasis.iter().any(|c| c.len() != 3) {
+        return vts("the emphasis is up to two of (normal, highlight, selection)");
+    }
+    let normal = menu.normal.as_ref().map(|n| colour(n, "normal")).transpose()?;
+    let given = [normal, Some(colour(&menu.highlight, "highlight")?), Some(colour(&menu.select, "selection")?)];
+    let (mut colours, mut states) = (vec![], [vec![], vec![], vec![]]);
+    for (state, c) in states.iter_mut().zip(given) {
+        state.push(c.map_or((0, 0), |c| (colours.len() as i64, c.1)));
+        colours.extend(c.map(|c| (c.0[0], c.0[1], c.0[2])));
+    }
+    for code in &menu.emphasis {
+        for (state, c) in states.iter_mut().zip(code) {
+            let Some(c) = c else {
+                state.push((0, 0));
+                continue;
+            };
+            let ([y, cr, cb], contrast) = colour(c, "emphasis")?;
+            let entry = colours.iter().position(|&k| k == (y, cr, cb)).unwrap_or_else(|| {
+                colours.push((y, cr, cb));
+                colours.len() - 1
+            });
+            state.push((entry as i64, contrast));
+        }
+    }
+    Ok((colours, states))
+}
+
 /// The program chain's colours: the normal colour if any, then the
-/// highlight and the selection; none for a menu without buttons.
+/// highlight and the selection, then those of the emphasis that are not
+/// there yet; none for a menu without buttons.
 pub fn palette(menu: &Menu) -> Result<Vec<(i64, i64, i64)>> {
     if menu.buttons.is_empty() {
         return Ok(vec![]);
     }
-    let t = |c: [i64; 3]| (c[0], c[1], c[2]);
-    let mut colours = vec![t(colour(&menu.highlight, "highlight")?.0), t(colour(&menu.select, "selection")?.0)];
-    if let Some(n) = &menu.normal {
-        colours.insert(0, t(colour(n, "normal")?.0));
-    }
-    Ok(colours)
+    Ok(drawn(menu)?.0)
 }
 
-/// The menu's subpicture unit: the overlay, shown in the normal colour
-/// (palette 0, its contrast) or not at all; `letterbox`: squeezed for the
-/// letterboxed picture.
+/// The palette entries and the contrasts of the four pixel codes: the
+/// background shows nothing, nor does a code that is not in `drawn`.
+fn codes(drawn: &[(i64, i64)]) -> ([i64; 4], [i64; 4]) {
+    let (mut entries, mut contrasts) = ([0; 4], [0; 4]);
+    for (k, &(entry, contrast)) in drawn.iter().enumerate() {
+        entries[k + 1] = entry;
+        contrasts[k + 1] = contrast;
+    }
+    (entries, contrasts)
+}
+
+/// The menu's subpicture unit: the overlay, shown in the normal colours or
+/// not at all; `letterbox`: squeezed for the letterboxed picture.
 pub fn unit(menu: &Menu, width: i64, height: i64, letterbox: bool) -> Result<Vec<u8>> {
     let mut o = overlay(menu, width, height)?;
     if letterbox {
@@ -340,28 +385,27 @@ pub fn unit(menu: &Menu, width: i64, height: i64, letterbox: bool) -> Result<Vec
             Overlay::from_rects(width, height, &rects, 1)?
         };
     }
-    match &menu.normal {
-        None => spu::encode(&o, true, &[0; 4], &[0; 4], None, None),
-        Some(n) => spu::encode(&o, true, &[0; 4], &[0, colour(n, "normal")?.1, 0, 0], None, None),
-    }
+    let (entries, contrasts) = codes(&drawn(menu)?.1[0]);
+    spu::encode(&o, true, &entries, &contrasts, None, None)
 }
 
 /// The highlight information of the menu's navigation packs (the PCI from
 /// 0x60 to 0x316), shown from `s_ptm`; `kinds`: the button groups of a
 /// 16:9 menu, `height` its picture's lines.
 pub fn hli(menu: &Menu, s_ptm: i64, kinds: &[i64], height: i64) -> Result<Vec<u8>> {
-    let first = if menu.normal.is_some() { 1 } else { 0 };
-    let colours = [first, colour(&menu.highlight, "highlight")?.1, first + 1, colour(&menu.select, "selection")?.1];
-    hli_bytes(&menu.buttons, s_ptm, 0xFFFF_FFFF, menu.button_offset, menu.first_button, colours, kinds, height)
+    let [_, selected, activated] = drawn(menu)?.1;
+    hli_bytes(&menu.buttons, s_ptm, 0xFFFF_FFFF, menu.button_offset, menu.first_button, [&selected, &activated],
+              kinds, height)
 }
 
 /// The highlight information (PCI 0x60 to 0x316): the buttons, shown from
-/// `s_ptm` to `e_ptm`, drawn selected and activated with the palette
-/// entries and contrasts `colours`; `kinds`: the types of the button groups
-/// (none: one group of the normal type).
+/// `s_ptm` to `e_ptm`; `states`: what the overlay's codes from 1 on are
+/// drawn with selected and activated, a (palette entry, contrast) each;
+/// `kinds`: the types of the button groups (none: one group of the normal
+/// type).
 #[allow(clippy::too_many_arguments)]
-pub fn hli_bytes(buttons: &[Button], s_ptm: i64, e_ptm: i64, button_offset: i64, first_button: i64, colours: [i64; 4],
-                 kinds: &[i64], height: i64) -> Result<Vec<u8>> {
+pub fn hli_bytes(buttons: &[Button], s_ptm: i64, e_ptm: i64, button_offset: i64, first_button: i64,
+                 states: [&[(i64, i64)]; 2], kinds: &[i64], height: i64) -> Result<Vec<u8>> {
     let mut out = vec![0u8; 0x316 - 0x60];
     if buttons.is_empty() {
         return Ok(out);
@@ -384,10 +428,15 @@ pub fn hli_bytes(buttons: &[Button], s_ptm: i64, e_ptm: i64, button_offset: i64,
     crate::py::put_u32(&mut out, 10, e_ptm)?;
     crate::py::put_u16(&mut out, 14, mode)?;
     out[16..22].copy_from_slice(&[button_offset as u8, n, n, 0, first_button as u8, 0]);
-    // colour table 1: the pattern code, the highlight's palette entry and
-    // contrast when selected, the selection's when activated
-    let [hl, hl_c, sel, sel_c] = colours.map(|c| c as u8);
-    out[0x16..0x1E].copy_from_slice(&[0x00, hl << 4, 0x00, hl_c << 4, 0x00, sel << 4, 0x00, sel_c << 4]);
+    // colour table 1: selected, then activated, the palette entries of the
+    // codes 3, 2, 1 and 0 and their contrasts
+    for (k, state) in states.into_iter().enumerate() {
+        let (e, c) = codes(state);
+        for (j, v) in [(0, e), (2, c)] {
+            out[0x16 + 4 * k + j] = (v[3] << 4 | v[2]) as u8;
+            out[0x17 + 4 * k + j] = (v[1] << 4 | v[0]) as u8;
+        }
+    }
     let groups: Vec<Option<i64>> = if kinds.is_empty() { vec![None] } else { kinds.iter().map(|&k| Some(k)).collect() };
     for (g, kind) in groups.iter().enumerate() {
         let rects: Vec<_> = buttons.iter()
