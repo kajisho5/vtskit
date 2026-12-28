@@ -515,6 +515,16 @@ def menu_cases(p, title, menu, wide):
     yield mts("a normal colour", [{**m, "normal": [16, 128, 128, 9], "highlight": [200, 100, 50, 7],
                                    "select": [1, 2, 3]}])
     yield mts("an overlay", [{**m, "overlay": pixels_overlay(720, 480, lambda x, y: 1 if (x // 40 + y // 30) % 3 == 0 else 0)}])
+    codes = pixels_overlay(720, 480, lambda x, y: (x // 40 + y // 30) % 4)
+    white, blue, gold = [235, 128, 128], [90, 90, 220, 12], [200, 150, 30]
+    yield mts("letters and a frame in their own colours", [
+        {**m, "overlay": codes, "normal": white, "highlight": blue, "emphasis": [[None, gold, white], [white, None, None]]}])
+    yield mts("the emphasis without a normal colour", [{**m, "overlay": codes, "emphasis": [[gold, blue, gold]]}],
+              letterbox=False)
+    yield mts("three emphasis codes", [{**m, "emphasis": [[None, gold, gold]] * 3}])
+    yield mts("an emphasis of two states", [{**m, "emphasis": [[gold, gold]]}])
+    yield mts("an emphasis colour of two numbers", [{**m, "emphasis": [[None, [1, 2], gold]]}])
+    yield mts("an emphasis contrast of 16", [{**m, "emphasis": [[None, [1, 2, 3, 16], gold]]}])
     yield mts("an overlay of another size", [{**m, "overlay": rects_overlay(10, 10, [(1, 1, 2, 2)])}])
     yield mts("auto buttons and odd rectangles", [{**m, "buttons": [
         {"rect": [0, 0, 720, 480], "command": B, "auto": True},

@@ -414,6 +414,9 @@ fn menu_of(d: &Json) -> Result<Menu> {
     m.still = d.get("still").map_or(Ok(Val::None), val)?;
     m.up = d.get("up").map_or(Ok(Val::Int(0)), val)?;
     m.letterbox_buttons = d.get("letterbox_buttons").map_or(Ok(Val::Bool(true)), val)?;
+    m.emphasis = list(d.get("emphasis"), "emphasis")?.iter()
+        .map(|code| list(Some(code), "emphasis")?.iter().map(|c| opt_vals(Some(c), "emphasis")).collect())
+        .collect::<Result<_>>()?;
     Ok(m)
 }
 

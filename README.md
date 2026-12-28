@@ -145,7 +145,11 @@ oncemore writing its discs with vtskit.
   leave room for): it is written as 0.4.2 wrote it, one group of up to 36
   buttons and no letterbox stream, its program chain naming no letterbox
   stream; beside menus that have one, each program chain names its own
-  streams, as dvdauthor does. A menu that sets none of `still`, `up` and
+  streams, as dvdauthor does. Since 1.1.0 the overlay may use the pixel
+  codes 2 and 3 with colours of their own in each state (`emphasis`: normal,
+  selected, activated): a button's letters in one colour inside a frame in
+  another, or a frame that is thinner selected than not; a menu without it
+  is written as before. A menu that sets none of `still`, `up` and
   `letterbox_buttons` is written as in 0.4.2, unless it is 16:9 with
   buttons. A title may name the program chains that
   follow, precede and contain it (`next_pgc`, `prev_pgc`, `up_pgc`): under
@@ -246,7 +250,9 @@ compiles for the same statement, and a disc described in its language
 titlesets) comes out with the same IFOs; for menus, the highlight
 information of every navigation pack and the IFOs' menu tables are
 dvdauthor's (its buttons made with spumux), and a menu's overlay in a
-normal colour is spumux's unit byte for byte; still menus (for ever, for some
+normal colour is spumux's unit byte for byte; a menu whose buttons light up in several
+colours shows every pixel, not selected, selected and activated, in the colour it has
+on the disc spumux and dvdauthor make from pictures of the same buttons; still menus (for ever, for some
 seconds, a cell of two) have dvdauthor's menu tables byte for byte, and a
 16:9 menu given spumux's buttons for the wide and the letterboxed picture
 (shown every way, without pan-scan, without letterbox) has dvdauthor's
